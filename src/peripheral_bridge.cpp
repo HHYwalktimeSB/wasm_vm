@@ -195,6 +195,7 @@ PeripheralStep PeripheralBridge::step(PeripheralInput input) {
 
     auto step = simulation_.step(world);
     tick_ = step.tick;
+    output.measurements = std::move(step.measurements);
     output.time_ns = step.time_ns;
     for (auto& [robot, sequence, transfer] : step.commands) {
         const auto& connection = connections_.at(robot);

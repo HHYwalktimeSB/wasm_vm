@@ -1,0 +1,10 @@
+config_version=5
+
+[application]
+config/name="Robot Test Yard"
+run/main_scene="res://test_yard.tscn"
+
+[rendering]
+renderer/rendering_method="gl_compatibility"
+environment/defaults/default_clear_color=Color(0.13, 0.16, 0.2, 1)
+

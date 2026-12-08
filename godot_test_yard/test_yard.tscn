@@ -1,0 +1,186 @@
+[gd_scene format=3]
+
+[ext_resource type="Script" path="res://robot.gd" id="1"]
+
+[sub_resource type="StandardMaterial3D" id="FloorMat"]
+albedo_color = Color(0.27, 0.3, 0.34, 1)
+
+[sub_resource type="BoxMesh" id="FloorMesh"]
+material = SubResource("FloorMat")
+size = Vector3(18, 0.5, 14)
+
+[sub_resource type="BoxShape3D" id="FloorShape"]
+size = Vector3(18, 0.5, 14)
+
+[sub_resource type="StandardMaterial3D" id="WallMat"]
+albedo_color = Color(0.72, 0.29, 0.2, 1)
+
+[sub_resource type="BoxMesh" id="WallMesh"]
+material = SubResource("WallMat")
+size = Vector3(3, 1.3, 0.65)
+
+[sub_resource type="BoxShape3D" id="WallShape"]
+size = Vector3(3, 1.3, 0.65)
+
+[sub_resource type="StandardMaterial3D" id="BarrierLeftMat"]
+albedo_color = Color(0.72, 0.29, 0.2, 1)
+
+[sub_resource type="BoxMesh" id="BarrierLeftMesh"]
+material = SubResource("BarrierLeftMat")
+size = Vector3(1.1, 1, 3)
+
+[sub_resource type="BoxShape3D" id="BarrierLeftShape"]
+size = Vector3(1.1, 1, 3)
+
+[sub_resource type="StandardMaterial3D" id="BarrierRightMat"]
+albedo_color = Color(0.72, 0.29, 0.2, 1)
+
+[sub_resource type="BoxMesh" id="BarrierRightMesh"]
+material = SubResource("BarrierRightMat")
+size = Vector3(1, 1, 2.5)
+
+[sub_resource type="BoxShape3D" id="BarrierRightShape"]
+size = Vector3(1, 1, 2.5)
+
+[sub_resource type="StandardMaterial3D" id="Salvage0Mat"]
+albedo_color = Color(0.95, 0.66, 0.15, 1)
+
+[sub_resource type="BoxMesh" id="Salvage0Mesh"]
+material = SubResource("Salvage0Mat")
+size = Vector3(0.48, 0.5, 0.48)
+
+[sub_resource type="StandardMaterial3D" id="Salvage1Mat"]
+albedo_color = Color(0.95, 0.66, 0.15, 1)
+
+[sub_resource type="BoxMesh" id="Salvage1Mesh"]
+material = SubResource("Salvage1Mat")
+size = Vector3(0.48, 0.5, 0.48)
+
+[sub_resource type="StandardMaterial3D" id="Salvage2Mat"]
+albedo_color = Color(0.95, 0.66, 0.15, 1)
+
+[sub_resource type="BoxMesh" id="Salvage2Mesh"]
+material = SubResource("Salvage2Mat")
+size = Vector3(0.48, 0.5, 0.48)
+
+[sub_resource type="StandardMaterial3D" id="ChassisMat"]
+albedo_color = Color(0.16, 0.52, 0.85, 1)
+
+[sub_resource type="BoxMesh" id="ChassisMesh"]
+material = SubResource("ChassisMat")
+size = Vector3(1.2, 0.48, 1.5)
+
+[sub_resource type="StandardMaterial3D" id="TrackLeftMat"]
+albedo_color = Color(0.09, 0.12, 0.17, 1)
+
+[sub_resource type="BoxMesh" id="TrackLeftMesh"]
+material = SubResource("TrackLeftMat")
+size = Vector3(0.32, 0.36, 1.65)
+
+[sub_resource type="StandardMaterial3D" id="TrackRightMat"]
+albedo_color = Color(0.09, 0.12, 0.17, 1)
+
+[sub_resource type="BoxMesh" id="TrackRightMesh"]
+material = SubResource("TrackRightMat")
+size = Vector3(0.32, 0.36, 1.65)
+
+[sub_resource type="StandardMaterial3D" id="ScannerMat"]
+albedo_color = Color(0.2, 0.8, 0.65, 1)
+
+[sub_resource type="BoxMesh" id="ScannerMesh"]
+material = SubResource("ScannerMat")
+size = Vector3(0.46, 0.24, 0.4)
+
+[sub_resource type="BoxShape3D" id="RobotShape"]
+size = Vector3(1.62, 0.84, 1.65)
+
+[node name="TestYard" type="Node3D"]
+
+[node name="Robot" type="CharacterBody3D" parent="."]
+position = Vector3(0, 0.01, 3)
+script = ExtResource("1")
+
+[node name="Collision" type="CollisionShape3D" parent="Robot"]
+position = Vector3(0, 0.42, 0)
+shape = SubResource("RobotShape")
+
+[node name="Floor" type="StaticBody3D" parent="."]
+position = Vector3(0, -0.25, 0)
+
+[node name="Collision" type="CollisionShape3D" parent="Floor"]
+shape = SubResource("FloorShape")
+
+[node name="Mesh" type="MeshInstance3D" parent="Floor"]
+mesh = SubResource("FloorMesh")
+
+[node name="Wall" type="StaticBody3D" parent="."]
+position = Vector3(0, 0.65, -2)
+
+[node name="Collision" type="CollisionShape3D" parent="Wall"]
+shape = SubResource("WallShape")
+
+[node name="Mesh" type="MeshInstance3D" parent="Wall"]
+mesh = SubResource("WallMesh")
+
+[node name="BarrierLeft" type="StaticBody3D" parent="."]
+position = Vector3(-4, 0.5, 1)
+
+[node name="Collision" type="CollisionShape3D" parent="BarrierLeft"]
+shape = SubResource("BarrierLeftShape")
+
+[node name="Mesh" type="MeshInstance3D" parent="BarrierLeft"]
+mesh = SubResource("BarrierLeftMesh")
+
+[node name="BarrierRight" type="StaticBody3D" parent="."]
+position = Vector3(4, 0.5, -3)
+
+[node name="Collision" type="CollisionShape3D" parent="BarrierRight"]
+shape = SubResource("BarrierRightShape")
+
+[node name="Mesh" type="MeshInstance3D" parent="BarrierRight"]
+mesh = SubResource("BarrierRightMesh")
+
+[node name="Salvage0" type="MeshInstance3D" parent="."]
+position = Vector3(3, 0.25, 2)
+mesh = SubResource("Salvage0Mesh")
+
+[node name="Salvage1" type="MeshInstance3D" parent="."]
+position = Vector3(-4, 0.25, -4)
+mesh = SubResource("Salvage1Mesh")
+
+[node name="Salvage2" type="MeshInstance3D" parent="."]
+position = Vector3(1, 0.25, -5)
+mesh = SubResource("Salvage2Mesh")
+
+[node name="Chassis" type="MeshInstance3D" parent="Robot"]
+position = Vector3(0, 0.37, 0)
+mesh = SubResource("ChassisMesh")
+
+[node name="TrackLeft" type="MeshInstance3D" parent="Robot"]
+position = Vector3(-0.65, 0.18, 0)
+mesh = SubResource("TrackLeftMesh")
+
+[node name="TrackRight" type="MeshInstance3D" parent="Robot"]
+position = Vector3(0.65, 0.18, 0)
+mesh = SubResource("TrackRightMesh")
+
+[node name="Scanner" type="MeshInstance3D" parent="Robot"]
+position = Vector3(0, 0.71, -0.35)
+mesh = SubResource("ScannerMesh")
+
+[node name="Camera" type="Camera3D" parent="."]
+position = Vector3(0, 13, 11)
+rotation_degrees = Vector3(-50, 0, 0)
+current = true
+projection = 1
+size = 15.0
+
+[node name="Light" type="DirectionalLight3D" parent="."]
+rotation_degrees = Vector3(-58, -24, 0)
+shadow_enabled = true
+
+[node name="Controls" type="Label" parent="."]
+offset_left = 16.0
+offset_top = 12.0
+text = "Robot Test Yard | Arrow keys to move | R to reset"
+

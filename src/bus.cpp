@@ -1,4 +1,6 @@
 #include <string>
+#include <algorithm>
+#include <utility>
 #include "robot_sim/bus.hpp"
 #include "checksum.hpp"
 
@@ -40,7 +42,10 @@ uint32_t Bus::mmio_offset(uint64_t address, unsigned width) const {
     if (width != 4) throw Fault(FaultKind::width, address);
     if (address % 4) throw Fault(FaultKind::alignment, address);
     const auto offset = static_cast<uint32_t>(address - base_);
-    if ((offset >= 0x100 && !enabled_) || (offset >= 0x120 && !dma_limit_))
+    if ((offset >= 0x100 && !enabled_) ||
+        (offset >= 0x100 && offset < 0x140 && serial()) ||
+        (offset >= 0x120 && offset < 0x140 && !dma_limit_) ||
+        (offset >= 0x140 && !serial()))
         throw Fault(FaultKind::register_access, address);
     ++accesses_;
     return offset;
@@ -53,7 +58,9 @@ uint64_t Bus::load(uint64_t address, unsigned width) const {
             result |= uint64_t(ram_[size_t(address) + i]) << (8 * i);
         return result;
     }
-    switch (mmio_offset(address, width)) {
+    const auto offset = mmio_offset(address, width);
+    if (offset >= 0x140) return serial_load(offset);
+    switch (offset) {
     case 0x00: return static_cast<uint32_t>(power_);
     case 0x10: return static_cast<uint32_t>(time_ns_);
     case 0x14: return time_ns_ >> 32;
@@ -62,6 +69,7 @@ uint64_t Bus::load(uint64_t address, unsigned width) const {
     case 0x20: return irq_;
     case 0x24: return wake_mask_;
     case 0x28: return alarm_armed_;
+    case 0x2c: return irq_enable_;
     case 0x30: return gpio_;
     case 0x100: return target_;
     case 0x108: return status_;
@@ -79,7 +87,12 @@ void Bus::store(uint64_t address, unsigned width, uint64_t value) {
         return;
     }
     const auto word = static_cast<uint32_t>(value);
-    switch (mmio_offset(address, width)) {
+    const auto offset = mmio_offset(address, width);
+    if (offset >= 0x140) {
+        serial_store(offset, word);
+        return;
+    }
+    switch (offset) {
     case 0x00:
         if (word > 2) break;
         power_ = static_cast<Power>(word);
@@ -93,6 +106,7 @@ void Bus::store(uint64_t address, unsigned width, uint64_t value) {
         alarm_armed_ = word != 0;
         if (alarm_armed_) alarm_ = alarm_shadow_;
         return;
+    case 0x2c: irq_enable_ = word; return;
     case 0x30: gpio_ = word; return;
     case 0x100: target_ = word; return;
     case 0x120: dma_address_ = word; return;
@@ -137,11 +151,29 @@ void Bus::tick() {
 void Bus::configure(std::optional<ControllerConfig> controller) {
     if (pending_) throw std::logic_error("controller is busy");
     if (controller) {
-        if (controller->protocol != Protocol::abstract || !controller->timeout_ticks ||
+        if ((controller->protocol != Protocol::abstract && controller->protocol != Protocol::uart &&
+             controller->protocol != Protocol::i2c) || !controller->timeout_ticks ||
             !controller->bytes_per_second ||
-            controller->dma_max_bytes > 65536)
+            controller->dma_max_bytes > 65536 ||
+            (controller->protocol == Protocol::uart &&
+             (!controller->uart_rx_fifo || controller->uart_rx_fifo > 65536)))
             throw std::invalid_argument("unsupported controller configuration");
-        connect(controller->controller, controller->peripheral, controller->address);
+        if (controller->protocol == Protocol::abstract)
+            connect(controller->controller, controller->peripheral, controller->address);
+    }
+    const auto next = controller ? controller->protocol : Protocol::abstract;
+    if (serial() || next != Protocol::abstract) {
+        reset_serial();
+        clear_uart_input();
+        uart_output_.clear();
+        uart_output_bytes_ = 0;
+        i2c_devices_.clear();
+        measurements_.clear();
+    }
+    protocol_ = next;
+    if (controller) {
+        fifo_capacity_ = controller->uart_rx_fifo;
+        byte_ns_ = (999999999ull + controller->bytes_per_second) / controller->bytes_per_second;
     }
     enabled_ = controller.has_value();
     dma_limit_ = controller ? controller->dma_max_bytes : 0;
@@ -178,6 +210,7 @@ void Bus::complete(uint32_t status, uint32_t response, std::span<const uint8_t> 
 }
 
 void Bus::boundary(uint64_t time_ns, uint32_t irq, bool check_alarm) {
+    advance_serial(time_ns);
     time_ns_ = time_ns;
     irq_ |= irq;
     if (check_alarm && alarm_armed_ && time_ns_ >= alarm_) {
@@ -197,6 +230,7 @@ uint64_t Bus::checksum() const {
                       uint64_t(gpio_), uint64_t(target_), uint64_t(response_),
                       uint64_t(status_), uint64_t(dma_address_), uint64_t(dma_size_)})
         hash.word(word);
+    if (irq_enable_) hash.word(irq_enable_);
     hash.word(pending_.has_value());
     if (pending_) {
         hash.word(pending_->target);
@@ -206,7 +240,381 @@ uint64_t Bus::checksum() const {
         hash.word(pending_->direction);
         hash.word(issued_);
     }
+    if (serial()) {
+        for (auto word : {uint64_t(protocol_), serial_now_, byte_ns_, uint64_t(fifo_capacity_),
+             uint64_t(dma_limit_), uint64_t(serial_flags_), uint64_t(tx_address_), uint64_t(tx_size_),
+             uint64_t(rx_address_), uint64_t(rx_size_), uint64_t(tx_count_), uint64_t(rx_count_),
+             uint64_t(serial_result_), uint64_t(target_)}) hash.word(word);
+        auto bytes = [&](const auto& data) {
+            hash.word(data.size());
+            for (auto b : data) hash.byte(b);
+        };
+        auto run = [&](const UartBytes& value) {
+            hash.word(value.first_ns);
+            hash.word(value.byte_ns);
+            bytes(value.bytes);
+        };
+        bytes(uart_fifo_);
+        hash.word(rx_dma_.has_value());
+        if (rx_dma_) { hash.word(rx_dma_->address); hash.word(rx_dma_->size); }
+        hash.word(uart_tx_.has_value());
+        if (uart_tx_) { run(uart_tx_->run); hash.word(uart_tx_->consumed); }
+        hash.word(uart_input_.size());
+        for (const auto& input : uart_input_) { run(input.run); hash.word(input.consumed); }
+        hash.word(uart_output_.size());
+        for (const auto& output : uart_output_) run(output);
+        hash.word(i2c_devices_.size());
+        for (const auto& [address, device] : i2c_devices_) {
+            hash.word(address);
+            hash.word(device.pointer);
+            hash.word(device.measurement_status);
+            hash.word(device.config.writable);
+            if (device.config.writable_prefix) hash.word(*device.config.writable_prefix + 1u);
+            hash.word(device.config.trigger_register ? *device.config.trigger_register : 256);
+            hash.word(device.config.status_register ? *device.config.status_register : 256);
+            bytes(device.config.registers);
+        }
+        hash.word(i2c_.has_value());
+        if (i2c_) {
+            hash.word(i2c_->address); hash.word(i2c_->rx_address); hash.word(i2c_->rx_size);
+            hash.word(i2c_->phase_ns); hash.word(i2c_->addressed); hash.word(i2c_->reading);
+            bytes(i2c_->tx); bytes(i2c_->rx);
+        }
+        hash.word(measurements_.size());
+        for (const auto& command : measurements_) {
+            hash.word(command.address); hash.word(command.command);
+        }
+    }
     return hash.value();
 }
+
+namespace {
+constexpr uint32_t tx_busy = 1, rx_ready = 2, tx_done = 4, rx_busy = 8,
+                   dma_done = 16, rx_overrun = 32, rejected = 64, i2c_done = 128;
+constexpr uint32_t rx_irq = 16, tx_irq = 32, dma_irq = 64, error_irq = 128, i2c_irq = 256;
+constexpr size_t uart_tick_limit = 65536;
+
+uint64_t after(uint64_t time, uint64_t delay) {
+    if (delay > UINT64_MAX - time) throw std::overflow_error("serial clock exhausted");
+    return time + delay;
+}
+}
+
+uint32_t Bus::serial_load(uint32_t offset) const {
+    switch (offset) {
+    case 0x140:
+        return serial_flags_ | ((uart_tx_ || i2c_) ? tx_busy : 0) |
+            (rx_dma_ ? rx_busy : 0) | (!uart_fifo_.empty() ? rx_ready : 0);
+    case 0x148:
+        if (protocol_ == Protocol::uart) {
+            if (rx_dma_ || uart_fifo_.empty()) return 0;
+            const auto value = uart_fifo_.front();
+            uart_fifo_.pop_front();
+            return value;
+        }
+        break;
+    case 0x14c: return tx_address_;
+    case 0x150: return tx_size_;
+    case 0x154: return rx_address_;
+    case 0x158: return rx_size_;
+    case 0x160: if (protocol_ == Protocol::i2c) return target_; break;
+    case 0x164: return serial_result_;
+    case 0x168: return tx_count_;
+    case 0x16c: return rx_count_;
+    }
+    throw Fault(FaultKind::register_access, uint64_t(base_) + offset);
+}
+
+void Bus::check_dma(uint32_t address, uint32_t size) const {
+    if (size > dma_limit_ || (size && uint64_t(address) + size > ram_.size()))
+        throw Fault(FaultKind::bounds, address);
+}
+
+void Bus::serial_store(uint32_t offset, uint32_t word) {
+    switch (offset) {
+    case 0x140:
+        serial_flags_ &= ~(word & (tx_done | dma_done | rx_overrun | rejected | i2c_done));
+        return;
+    case 0x144:
+        if (protocol_ == Protocol::uart && word <= UINT8_MAX) {
+            start_uart({static_cast<uint8_t>(word)});
+            return;
+        }
+        break;
+    case 0x14c: tx_address_ = word; return;
+    case 0x150: tx_size_ = word; return;
+    case 0x154: rx_address_ = word; return;
+    case 0x158: rx_size_ = word; return;
+    case 0x160:
+        if (protocol_ == Protocol::i2c && word <= 127) { target_ = word; return; }
+        break;
+    case 0x15c:
+        if (word == 0) { reset_serial(); return; }
+        if (protocol_ == Protocol::uart && word == 1) {
+            if (rx_dma_ || !rx_size_) {
+                serial_flags_ |= rejected;
+                irq_ |= error_irq;
+                return;
+            }
+            check_dma(rx_address_, rx_size_);
+            rx_count_ = 0;
+            serial_flags_ &= ~dma_done;
+            rx_dma_ = RxDma{rx_address_, rx_size_};
+            const auto count = std::min<size_t>(uart_fifo_.size(), rx_size_);
+            std::copy_n(uart_fifo_.begin(), count, ram_.begin() + rx_address_);
+            uart_fifo_.erase(uart_fifo_.begin(), uart_fifo_.begin() + count);
+            advance_rx_dma(count);
+            return;
+        }
+        if (protocol_ == Protocol::uart && word == 2) {
+            if (uart_tx_ || !tx_size_ || tx_size_ > uart_tick_limit - uart_output_bytes_) {
+                serial_flags_ |= rejected;
+                irq_ |= error_irq;
+                return;
+            }
+            check_dma(tx_address_, tx_size_);
+            const auto begin = ram_.begin() + tx_address_;
+            start_uart({begin, begin + tx_size_});
+            return;
+        }
+        if (protocol_ == Protocol::uart && word == 4) { rx_dma_.reset(); return; }
+        if (protocol_ == Protocol::i2c && word == 3) { start_i2c(); return; }
+        break;
+    }
+    throw Fault(FaultKind::register_access, uint64_t(base_) + offset);
+}
+
+void Bus::reset_serial() {
+    uart_tx_.reset();
+    uart_fifo_.clear();
+    rx_dma_.reset();
+    i2c_.reset();
+    tx_address_ = tx_size_ = rx_address_ = rx_size_ = 0;
+    serial_flags_ = rx_count_ = tx_count_ = serial_result_ = target_ = 0;
+    irq_ &= ~(rx_irq | tx_irq | dma_irq | error_irq | i2c_irq);
+}
+
+void Bus::start_uart(std::vector<uint8_t> bytes) {
+    if (uart_tx_ || bytes.size() > uart_tick_limit - uart_output_bytes_) {
+        serial_flags_ |= rejected;
+        irq_ |= error_irq;
+        return;
+    }
+    const auto first = after(serial_now_, byte_ns_);
+    after(first, byte_ns_ * (bytes.size() - 1));
+    serial_flags_ &= ~tx_done;
+    tx_count_ = 0;
+    uart_tx_ = WireRun{UartBytes{first, byte_ns_, std::move(bytes)}};
+}
+
+void Bus::advance_rx_dma(size_t count) {
+    rx_count_ += static_cast<uint32_t>(count);
+    if (rx_count_ == rx_dma_->size) {
+        rx_dma_.reset();
+        serial_flags_ |= dma_done;
+        irq_ |= dma_irq;
+    }
+}
+
+UartDelivery Bus::receive_uart(std::span<const uint8_t> bytes) {
+    size_t copied = 0;
+    if (rx_dma_) {
+        copied = std::min<size_t>(bytes.size(), rx_dma_->size - rx_count_);
+        std::copy_n(bytes.begin(), copied, ram_.begin() + rx_dma_->address + rx_count_);
+        advance_rx_dma(copied);
+    }
+    bytes = bytes.subspan(copied);
+    const auto queued = std::min(bytes.size(), fifo_capacity_ - uart_fifo_.size());
+    if (queued && uart_fifo_.empty()) irq_ |= rx_irq;
+    uart_fifo_.insert(uart_fifo_.end(), bytes.begin(), bytes.begin() + queued);
+    if (queued != bytes.size()) {
+        serial_flags_ |= rx_overrun;
+        irq_ |= error_irq;
+    }
+    return {copied + queued, bytes.size() - queued};
+}
+
+void Bus::schedule_uart(UartBytes bytes) {
+    if (protocol_ != Protocol::uart || bytes.bytes.empty() || bytes.bytes.size() > uart_tick_limit ||
+        !bytes.byte_ns || bytes.byte_ns > 1000000000 || bytes.first_ns < serial_now_)
+        throw std::invalid_argument("invalid UART delivery");
+    after(bytes.first_ns, bytes.byte_ns * (bytes.bytes.size() - 1));
+    if (!uart_input_.empty()) {
+        const auto& last = uart_input_.back().run;
+        if (bytes.first_ns < last.first_ns + last.byte_ns * (last.bytes.size() - 1))
+            throw std::invalid_argument("out-of-order UART delivery");
+    }
+    uart_input_.push_back({std::move(bytes)});
+}
+
+std::vector<UartBytes> Bus::take_uart_output() {
+    uart_output_bytes_ = 0;
+    return std::exchange(uart_output_, {});
+}
+
+std::optional<uint64_t> Bus::next_serial_event() const {
+    if (i2c_) return i2c_->phase_ns;
+    auto deadline = [](const auto& wire) {
+        return wire.run.first_ns + wire.run.byte_ns * wire.consumed;
+    };
+    if (!uart_tx_) {
+        if (uart_input_.empty()) return {};
+        return deadline(uart_input_.front());
+    }
+    const auto tx = deadline(*uart_tx_);
+    return uart_input_.empty() ? tx : std::min(tx, deadline(uart_input_.front()));
+}
+
+void Bus::advance_serial(uint64_t now) {
+    if (!serial() || now < serial_now_) return;
+    serial_now_ = now;
+    if (protocol_ == Protocol::i2c) { advance_i2c(); return; }
+
+    auto available = [now](const WireRun& wire) {
+        if (now < wire.run.first_ns) return size_t{0};
+        const auto slots = (now - wire.run.first_ns) / wire.run.byte_ns;
+        return static_cast<size_t>(std::min<uint64_t>(slots, wire.run.bytes.size() - 1) + 1)
+            - wire.consumed;
+    };
+    if (uart_tx_) {
+        auto& wire = *uart_tx_;
+        const auto count = available(wire);
+        if (count) {
+            const auto time = wire.run.first_ns + wire.consumed * wire.run.byte_ns;
+            if (uart_output_.empty() ||
+                time - uart_output_.back().first_ns != uart_output_.back().bytes.size() * byte_ns_)
+                uart_output_.push_back({time, byte_ns_, {}});
+            auto& output = uart_output_.back().bytes;
+            const auto first = wire.run.bytes.begin() + wire.consumed;
+            output.insert(output.end(), first, first + count);
+            uart_output_bytes_ += count;
+            wire.consumed += count;
+            tx_count_ += static_cast<uint32_t>(count);
+            if (wire.consumed == wire.run.bytes.size()) {
+                uart_tx_.reset();
+                serial_flags_ |= tx_done;
+                irq_ |= tx_irq;
+            }
+        }
+    }
+    while (!uart_input_.empty()) {
+        auto& wire = uart_input_.front();
+        const auto count = available(wire);
+        if (!count) break;
+        receive_uart(std::span(wire.run.bytes).subspan(wire.consumed, count));
+        wire.consumed += count;
+        if (wire.consumed == wire.run.bytes.size()) uart_input_.pop_front();
+        else break;
+    }
+}
+
+std::span<const uint8_t> Bus::i2c_registers(uint8_t address) const {
+    return i2c_devices_.at(address).config.registers;
+}
+
+void Bus::attach_i2c(uint8_t address, I2cDeviceConfig device) {
+    const auto size = device.registers.size();
+    if (protocol_ != Protocol::i2c || address > 127 || !size || size > 256 ||
+        (device.writable_prefix && (!device.writable || *device.writable_prefix > size)) ||
+        (device.trigger_register && *device.trigger_register >= size) ||
+        (device.status_register && *device.status_register >= size) ||
+        device.trigger_register.has_value() != device.status_register.has_value() ||
+        (device.trigger_register && device.trigger_register == device.status_register) ||
+        !i2c_devices_.try_emplace(address, I2cDevice{std::move(device)}).second)
+        throw std::invalid_argument("invalid or duplicate I2C device");
+}
+
+void Bus::publish_i2c(uint8_t address, std::span<const uint8_t> registers, bool measurement_done) {
+    auto& device = i2c_devices_.at(address);
+    if (registers.size() != device.config.registers.size() ||
+        (measurement_done && device.measurement_status != 1))
+        throw std::invalid_argument("invalid I2C sample");
+    std::copy(registers.begin(), registers.end(), device.config.registers.begin());
+    if (measurement_done) device.measurement_status = 2;
+}
+
+std::vector<I2cMeasurement> Bus::take_measurements() {
+    return std::exchange(measurements_, {});
+}
+
+void Bus::start_i2c() {
+    if (i2c_ || (!tx_size_ && !rx_size_)) {
+        serial_flags_ |= rejected;
+        irq_ |= error_irq;
+        return;
+    }
+    check_dma(tx_address_, tx_size_);
+    check_dma(rx_address_, rx_size_);
+    after(serial_now_, (uint64_t(tx_size_) + rx_size_ + 2) * byte_ns_);
+    I2cTransaction request{serial_now_ + byte_ns_, target_, rx_address_, rx_size_};
+    request.reading = !tx_size_;
+    if (tx_size_) {
+        const auto first = ram_.begin() + tx_address_;
+        request.tx.assign(first, first + tx_size_);
+    }
+    tx_count_ = rx_count_ = serial_result_ = 0;
+    serial_flags_ &= ~i2c_done;
+    i2c_ = std::move(request);
+}
+
+void Bus::advance_i2c() {
+    auto finish = [&](uint32_t result) {
+        if (result == 1 && !i2c_->rx.empty()) {
+            std::copy(i2c_->rx.begin(), i2c_->rx.end(), ram_.begin() + i2c_->rx_address);
+            rx_count_ = static_cast<uint32_t>(i2c_->rx.size());
+        }
+        i2c_.reset();
+        serial_result_ = result;
+        serial_flags_ |= i2c_done;
+        irq_ |= i2c_irq;
+    };
+    while (i2c_ && i2c_->phase_ns <= serial_now_) {
+        auto& transfer = *i2c_;
+        const auto found = i2c_devices_.find(static_cast<uint8_t>(transfer.address));
+        if (found == i2c_devices_.end()) { finish(2); return; }
+        auto& device = found->second;
+        auto& config = device.config;
+        if (!transfer.addressed) {
+            transfer.addressed = true;
+            if (transfer.reading) {
+                transfer.rx.reserve(transfer.rx_size);
+                for (uint32_t i = 0; i < transfer.rx_size; ++i) {
+                    const auto reg = (device.pointer + i) % 256;
+                    transfer.rx.push_back(config.status_register == reg ? device.measurement_status :
+                        reg < config.registers.size() ? config.registers[reg] : 0xff);
+                }
+                transfer.phase_ns += byte_ns_ * transfer.rx_size;
+            } else transfer.phase_ns += byte_ns_;
+            continue;
+        }
+        if (transfer.reading) {
+            device.pointer = (device.pointer + transfer.rx_size) % 256;
+            finish(1);
+            return;
+        }
+
+        const auto value = transfer.tx[tx_count_];
+        const auto reg = device.pointer;
+        if (!tx_count_) device.pointer = value;
+        else {
+            if (config.trigger_register == reg) {
+                if (device.measurement_status == 1) { finish(3); return; }
+                measurements_.push_back({static_cast<uint8_t>(transfer.address), value});
+                device.measurement_status = 1;
+            } else if (config.writable && config.status_register != reg && reg < config.writable_prefix.value_or(static_cast<uint16_t>(config.registers.size())))
+                config.registers[reg] = value;
+            else { finish(3); return; }
+            device.pointer = (reg + 1) % 256;
+        }
+        ++tx_count_;
+        if (tx_count_ == transfer.tx.size()) {
+            if (!transfer.rx_size) { finish(1); return; }
+            transfer.reading = true;
+            transfer.addressed = false;
+        }
+        transfer.phase_ns += byte_ns_;
+    }
+}
+
 }
 

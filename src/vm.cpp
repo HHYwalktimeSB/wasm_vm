@@ -5,6 +5,13 @@
 #include <bit>
 #include <string_view>
 #include <utility>
+#ifdef ROBOT_HAS_JIT
+#include <array>
+#include <atomic>
+#include "x86_integer.hpp"
+#include <map>
+#include <mutex>
+#endif
 
 namespace robot_sim {
 namespace {
@@ -67,7 +74,148 @@ struct Reader {
     }
 };
 
-struct Instruction { uint8_t op; uint32_t a = 0; size_t target = 0; };
+struct Instruction {
+    uint8_t op;
+    uint8_t native_count = 0;
+    uint32_t a = 0;
+    size_t target = 0;
+};
+#ifdef ROBOT_HAS_JIT
+constexpr uint8_t max_native_instructions = 32;
+bool can_compile(uint8_t op) {
+    return op == 0x1a || (op >= 0x20 && op <= 0x22) || op == 0x41 ||
+           op == 0x45 || jit::supports_binary(op);
+}
+
+struct NativeBlock {
+    using Entry = void (*)(uint32_t* stack_top, uint32_t* locals);
+    Entry entry = nullptr;
+    size_t count = 0;
+    size_t stack_inputs = 0;
+    size_t stack_outputs = 0;
+};
+
+class NativeCache {
+public:
+    NativeBlock block(size_t function, size_t pc, std::span<const Instruction> code) {
+        const Key key{function, pc};
+        const auto hit = probe(key);
+        if (hit.entry) return hit.entry->second;
+
+        std::lock_guard lock(mutex_);
+        const auto miss = probe(key);
+        if (miss.entry) return miss.entry->second;
+        if (blocks_.size() == max_blocks) return {};
+        const auto entry = blocks_.emplace(key, compile(code)).first;
+        // Map nodes and native code remain alive until the owning Module is destroyed.
+        // Publish failed compilations too, so later callers reuse the interpreter fallback.
+        hits_[miss.index].store(&*entry, std::memory_order_release);
+        return entry->second;
+    }
+
+private:
+    static constexpr size_t max_blocks = 512;
+    using Key = std::pair<size_t, size_t>;
+    using Blocks = std::map<Key, NativeBlock>;
+    using Entry = Blocks::value_type;
+    struct Probe {
+        size_t index;
+        const Entry* entry;
+    };
+
+    Probe probe(const Key& key) const {
+        // The table is append-only and at most half full, so an empty slot ends a miss.
+        auto index = (key.second ^ (key.first * size_t{0x9e3779b9})) % hits_.size();
+        for (;;) {
+            const auto* entry = hits_[index].load(std::memory_order_acquire);
+            if (!entry || entry->first == key) return {index, entry};
+            index = (index + 1) % hits_.size();
+        }
+    }
+
+    NativeBlock compile(std::span<const Instruction> code) {
+        using namespace asmjit;
+        class ErrorRecorder final : public ErrorHandler {
+        public:
+            void handle_error(Error error, const char*, BaseEmitter*) override { result = error; }
+            Error result = Error::kOk;
+        } errors;
+        CodeHolder holder;
+        if (holder.init(runtime_.environment()) != Error::kOk) return {};
+        holder.set_error_handler(&errors);
+        x86::Compiler cc(&holder);
+        auto* function = cc.add_func(FuncSignature::build<void, uint32_t*, uint32_t*>());
+        if (!function) return {};
+        const auto top = cc.new_gp_ptr();
+        const auto locals = cc.new_gp_ptr();
+        function->set_arg(0, top);
+        function->set_arg(1, locals);
+
+        std::vector<x86::Gp> values;
+        int input = 0;
+        auto peek = [&]() {
+            if (values.empty()) {
+                const auto value = cc.new_gp32();
+                cc.mov(value, x86::dword_ptr(top, 4 * --input));
+                values.push_back(value);
+            }
+            return values.back();
+        };
+        auto pop = [&]() {
+            const auto value = peek();
+            values.pop_back();
+            return value;
+        };
+        for (auto i : code) {
+            switch (i.op) {
+            case 0x1a: pop(); break;
+            case 0x20: {
+                const auto value = cc.new_gp32();
+                cc.mov(value, x86::dword_ptr(locals, 4 * i.a));
+                values.push_back(value);
+                break;
+            }
+            case 0x21: case 0x22: {
+                const auto value = i.op == 0x21 ? pop() : peek();
+                cc.mov(x86::dword_ptr(locals, 4 * i.a), value);
+                break;
+            }
+            case 0x41: {
+                const auto value = cc.new_gp32();
+                cc.mov(value, imm(i.a));
+                values.push_back(value);
+                break;
+            }
+            default: {
+                const auto rhs = pop();
+                if (i.op == 0x45) {
+                    const auto zero = cc.new_gp32();
+                    cc.xor_(zero, zero);
+                    values.push_back(jit::emit_binary(cc, 0x46, rhs, zero));
+                } else {
+                    const auto lhs = pop();
+                    values.push_back(jit::emit_binary(cc, i.op, lhs, rhs));
+                }
+                break;
+            }
+            }
+        }
+        const auto inputs = size_t(-input);
+        for (auto value : values) cc.mov(x86::dword_ptr(top, 4 * input++), value);
+        cc.ret();
+        cc.end_func();
+        if (errors.result != Error::kOk || cc.finalize() != Error::kOk) return {};
+        NativeBlock result{nullptr, code.size(), inputs, values.size()};
+        if (runtime_.add(&result.entry, &holder) != Error::kOk) return {};
+        return result;
+    }
+
+    std::mutex mutex_;
+    asmjit::JitRuntime runtime_;
+    Blocks blocks_;
+    std::array<std::atomic<const Entry*>, 2 * max_blocks> hits_{};
+};
+#endif
 struct Signature { uint32_t params; bool result; };
 struct Function { uint32_t type, locals = 0; std::vector<Instruction> code; };
 struct Global { uint32_t value; bool writable; };
@@ -83,13 +231,16 @@ unsigned width(uint8_t op) {
 }
 
 struct Module {
-    uint32_t initial = 0, maximum = UINT32_MAX, entry = UINT32_MAX;
+    uint32_t initial = 0, maximum = UINT32_MAX, entry = UINT32_MAX, irq_entry = UINT32_MAX;
     bool memory = false;
     WasmFeatures features;
     std::vector<Signature> types;
     std::vector<Function> functions;
     std::vector<Global> globals;
     std::vector<Segment> data;
+#ifdef ROBOT_HAS_JIT
+    mutable NativeCache native;
+#endif
     Signature signature(size_t index) const { return types[functions[index].type]; }
 };
 
@@ -228,6 +379,14 @@ void decode(Reader r, const Module& module, Function& f) {
         f.code.push_back(i);
     }
     require(r.bytes.empty(), "trailing bytes in function body");
+#ifdef ROBOT_HAS_JIT
+    uint8_t native_count = 0;
+    for (auto it = f.code.rbegin(); it != f.code.rend(); ++it) {
+        native_count = can_compile(it->op)
+            ? std::min<int>(native_count + 1, max_native_instructions) : 0;
+        it->native_count = native_count;
+    }
+#endif
 }
 }
 
@@ -298,6 +457,10 @@ std::shared_ptr<const Module> validate(std::span<const uint8_t> bytes, WasmFeatu
                     require(kind == 0 && m->signature(index).params == 0 &&
                             !m->signature(index).result, "entry must have signature () -> ()");
                     m->entry = index;
+                } else if (name == "robot_irq_v1") {
+                    require(kind == 0 && m->signature(index).params == 1 &&
+                            !m->signature(index).result, "IRQ entry must have signature (i32) -> ()");
+                    m->irq_entry = index;
                 }
             }
             break;
@@ -325,9 +488,10 @@ std::shared_ptr<const Module> validate(std::span<const uint8_t> bytes, WasmFeatu
     return m;
 }
 
-Vm::Vm(std::shared_ptr<const Module> module, uint32_t ram_cap)
+Vm::Vm(std::shared_ptr<const Module> module, uint32_t ram_cap, ExecutionMode mode)
     : module_(std::move(module)),
-      bus_(module_ ? module_->initial : 0, module_ ? std::min(ram_cap, module_->maximum) : 0) {
+      bus_(module_ ? module_->initial : 0, module_ ? std::min(ram_cap, module_->maximum) : 0),
+      mode_(mode) {
     if (!module_) throw std::invalid_argument("missing validated module");
     for (const auto& g : module_->globals) globals_.push_back(g.value);
     for (const auto& segment : module_->data)
@@ -404,6 +568,7 @@ uint64_t Vm::checksum() const {
     for (auto value : globals_) hash.word(value);
     hash.word(stack_.size());
     for (auto value : stack_) hash.word(value);
+    if (module_->irq_entry != UINT32_MAX) hash.word(irq_frame_depth_);
     hash.word(frames_.size());
     for (const auto& frame : frames_) {
         hash.word(frame.function);
@@ -421,17 +586,74 @@ std::optional<ExecutionLocation> Vm::location() const {
     return ExecutionLocation{frame.function, frame.pc - (trap_ && frame.pc ? 1 : 0)};
 }
 
-RunState Vm::run(uint64_t budget) try {
+RunState Vm::run(uint64_t budget) { return run_timed(budget, 0); }
+
+RunState Vm::run_timed(uint64_t budget, uint64_t duration_ns) try {
     if (trap_) std::rethrow_exception(trap_);
+    if (!frames_.empty() && bus_.power() == Power::sleep) return RunState::sleeping;
+    // Distribute the tick duration over the available CU using integer arithmetic.
+    const bool timed = bus_.serial() && budget && duration_ns;
+    const auto denominator = budget;
+    const auto whole_ns = timed ? duration_ns / denominator : 0;
+    const auto fraction = timed ? duration_ns % denominator : 0;
+    uint64_t remainder = 0, simulated = bus_.serial_time();
+    auto advance = [&](size_t count, uint64_t& time, uint64_t& carry) {
+        if (!timed) return;
+        time += whole_ns * count;
+        for (size_t i = 0; i < count && fraction; ++i) {
+            if (carry >= denominator - fraction) {
+                ++time;
+                carry -= denominator - fraction;
+            } else carry += fraction;
+        }
+    };
     auto pop = [&] { const auto v = stack_.back(); stack_.pop_back(); return v; };
     while (!frames_.empty()) {
-        if (bus_.power() == Power::sleep) return RunState::sleeping;
+        if (timed) bus_.advance_serial(simulated);
         if (!budget) return RunState::budget;
+        const auto enabled = !irq_frame_depth_ && module_->irq_entry != UINT32_MAX
+            ? bus_.irq_enable() : 0;
+        if (const auto pending = enabled & bus_.pending_irq()) {
+            stack_.push_back(pending);
+            call(module_->irq_entry);
+            irq_frame_depth_ = frames_.size();
+        }
         auto& frame = frames_.back();
         const auto& code = module_->functions[frame.function].code;
+#ifdef ROBOT_HAS_JIT
+        const auto count = code[frame.pc].native_count;
+        if (mode_ == ExecutionMode::automatic && count >= 2 && count <= budget) {
+            const auto block = module_->native.block(frame.function, frame.pc,
+                                                    std::span(code).subspan(frame.pc, count));
+            const auto size = stack_.size();
+            if (block.entry && block.stack_inputs <= size - frame.stack_base) {
+                auto block_end = simulated;
+                auto block_remainder = remainder;
+                advance(block.count, block_end, block_remainder);
+                // Preserve instruction-boundary delivery, even when CU share a timestamp.
+                const auto event = timed && enabled ? bus_.next_serial_event() : std::nullopt;
+                if (!event || block_end < *event) {
+                    const auto next_size = size - block.stack_inputs + block.stack_outputs;
+                    if (next_size > size) stack_.resize(next_size);
+                    auto* top = stack_.data();
+                    if (size) top += size;
+                    block.entry(top, frame.locals.data());
+                    if (next_size < size) stack_.resize(next_size);
+                    frame.pc += block.count;
+                    budget -= block.count;
+                    instructions_ += block.count;
+                    native_instructions_ += block.count;
+                    simulated = block_end;
+                    remainder = block_remainder;
+                    continue;
+                }
+            }
+        }
+#endif
         const auto i = code[frame.pc++];
         --budget;
         ++instructions_;
+        advance(1, simulated, remainder);
         switch (i.op) {
         case 0x00: throw std::runtime_error("guest unreachable");
         case 0x01: case 0x02: case 0x03: break;
@@ -442,6 +664,7 @@ RunState Vm::run(uint64_t budget) try {
             const bool result = module_->signature(frame.function).result;
             const auto value = result ? pop() : 0;
             stack_.resize(frame.stack_base);
+            if (frames_.size() == irq_frame_depth_) irq_frame_depth_ = 0;
             frames_.pop_back();
             if (result) stack_.push_back(value);
             break;

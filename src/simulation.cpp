@@ -86,10 +86,48 @@ RobotId Simulation::add_robot(const RobotConfig& config, std::shared_ptr<const M
     return next_id_++;
 }
 
+void Simulation::connect_uart(RobotId first, RobotId second) {
+    if (first == second || robots_.at(first).vm.bus().protocol() != Protocol::uart ||
+        robots_.at(second).vm.bus().protocol() != Protocol::uart ||
+        uart_peers_.contains(first) || uart_peers_.contains(second))
+        throw std::invalid_argument("UART links require two free UART controllers");
+    uart_peers_.emplace(first, second);
+    try {
+        uart_peers_.emplace(second, first);
+    } catch (...) {
+        uart_peers_.erase(first);
+        throw;
+    }
+}
+
+void Simulation::disconnect_uart(RobotId id) {
+    auto link = uart_peers_.find(id);
+    if (link == uart_peers_.end()) return;
+    const auto peer = link->second;
+    robots_.at(id).vm.bus().clear_uart_input();
+    robots_.at(peer).vm.bus().clear_uart_input();
+    uart_peers_.erase(link);
+    uart_peers_.erase(peer);
+}
+
+std::span<const uint8_t> Simulation::i2c_registers(RobotId robot, uint8_t address) const {
+    return robots_.at(robot).vm.bus().i2c_registers(address);
+}
+
+void Simulation::attach_i2c(RobotId robot, uint8_t address, I2cDeviceConfig device) {
+    robots_.at(robot).vm.bus().attach_i2c(address, std::move(device));
+}
+
+void Simulation::publish_i2c(RobotId robot, uint8_t address, std::span<const uint8_t> registers,
+                             bool measurement_done) {
+    robots_.at(robot).vm.bus().publish_i2c(address, registers, measurement_done);
+}
+
 bool Simulation::remove_robot(RobotId id) {
     const auto found = robots_.find(id);
     if (found == robots_.end()) return false;
     if (const auto alarm = found->second.queued_alarm) alarms_.erase({*alarm, id});
+    disconnect_uart(id);
     robots_.erase(found);
     return true;
 }
@@ -102,6 +140,7 @@ RobotSnapshot Simulation::inspect(RobotId id) const {
     if (snapshot.state == RunState::sleeping && snapshot.power != Power::sleep)
         snapshot.state = RunState::budget;
     snapshot.instructions = robot.vm.instructions();
+    snapshot.native_instructions = robot.vm.native_instructions();
     snapshot.mmio_accesses = bus.mmio_accesses();
     snapshot.alarms = bus.alarm_count();
     snapshot.ram_pages = bus.pages();
@@ -111,6 +150,12 @@ RobotSnapshot Simulation::inspect(RobotId id) const {
     snapshot.rtc_ns = bus.rtc_ns();
     snapshot.location = robot.vm.location();
     return snapshot;
+}
+
+void Simulation::set_debugger_attached(RobotId id, bool attached) {
+    auto& robot = robots_.at(id);
+    robot.debugger_attached = attached;
+    if (!attached) robot.stats.debug_checksum.reset();
 }
 
 std::span<const uint8_t> Simulation::ram(RobotId id) const { return robots_.at(id).vm.bus().ram(); }
@@ -149,7 +194,7 @@ StepResult Simulation::step(const WorldInput& input) {
         if (valid) robot.stats.dma_bytes += robot.pending_bytes;
     }
 
-    StepResult result{++tick_, time_ns_ += elapsed, 0, {}};
+    StepResult result{++tick_, time_ns_ += elapsed, 0, {}, {}};
     clock_remainder_ = nanos % config_.ticks_per_second;
     std::vector<Robot*> runnable;
     runnable.reserve(robots_.size());
@@ -168,6 +213,7 @@ StepResult Simulation::step(const WorldInput& input) {
         if (!robot.stats.fault.empty() || robot.stats.state == RunState::finished) continue;
         switch (bus.power()) {
         case Power::sleep:
+            robot.stats.state = RunState::sleeping;
             ++robot.stats.sleeping_ticks;
             robot.stats.sleeping_ns += elapsed;
             continue;
@@ -182,26 +228,37 @@ StepResult Simulation::step(const WorldInput& input) {
         }
         runnable.push_back(&robot);
     }
-    std::atomic_size_t next{0};
-    auto execute = [&] {
-        for (auto index = next.fetch_add(1); index < runnable.size(); index = next.fetch_add(1)) {
-            auto& robot = *runnable[index];
-            const auto rate = robot.vm.bus().power() == Power::active ?
-                robot.config.active_cu_per_second : robot.config.low_power_cu_per_second;
-            const auto total = rate + robot.remainder;
-            robot.remainder = total % config_.ticks_per_second;
-            try {
-                robot.stats.state = robot.vm.run(total / config_.ticks_per_second);
-            } catch (const Fault& fault) {
-                robot.stats.fault = fault.what();
-                robot.stats.memory_fault = fault.kind;
-                robot.stats.fault_address = fault.address;
-            } catch (const std::exception& fault) {
-                robot.stats.fault = fault.what();
-            }
+    const auto execute_robot = [&](size_t index) {
+        auto& robot = *runnable[index];
+        const auto rate = robot.vm.bus().power() == Power::active ?
+            robot.config.active_cu_per_second : robot.config.low_power_cu_per_second;
+        const auto total = rate + robot.remainder;
+        robot.remainder = total % config_.ticks_per_second;
+        try {
+            robot.stats.state = robot.vm.run_timed(total / config_.ticks_per_second, elapsed);
+        } catch (const Fault& fault) {
+            robot.stats.fault = fault.what();
+            robot.stats.memory_fault = fault.kind;
+            robot.stats.fault_address = fault.address;
+        } catch (const std::exception& fault) {
+            robot.stats.fault = fault.what();
         }
     };
-    workers_->run(execute, runnable.size());
+    if (config_.workers == 1 || runnable.size() <= 1) {
+        for (size_t index = 0; index < runnable.size(); ++index) execute_robot(index);
+    } else {
+        // Keep enough chunks for workers to load balance, even when VM costs differ.
+        const size_t chunk = std::clamp(runnable.size() / (8 * config_.workers), size_t{1}, size_t{4});
+        std::atomic_size_t next{0};
+        const auto execute = [&] {
+            for (auto start = next.fetch_add(chunk, std::memory_order_relaxed); start < runnable.size();
+                 start = next.fetch_add(chunk, std::memory_order_relaxed)) {
+                const auto end = std::min(start + chunk, runnable.size());
+                for (auto index = start; index < end; ++index) execute_robot(index);
+            }
+        };
+        workers_->run(execute, runnable.size());
+    }
     uint64_t hash = 14695981039346656037ull;
     auto mix = [&](uint64_t value) {
         for (int i = 0; i < 8; ++i) {
@@ -246,13 +303,45 @@ StepResult Simulation::step(const WorldInput& input) {
         const auto previous_power = bus.power();
         bus.boundary(time_ns_, 0, false);
         if (previous_power == Power::sleep && bus.power() != Power::sleep) ++robot.stats.wakes;
-        mix(id);
-        mix(robot.remainder);
-        mix(robot.sequence);
-        mix(robot.waiting ? robot.deadline : 0);
-        mix(robot.vm.checksum());
     }
-    result.checksum = hash;
+    // The only cross-worker UART handoff is at the tick boundary. Preserve wire spacing.
+    for (auto& [id, robot] : robots_) {
+        auto& bus = robot.vm.bus();
+        if (bus.protocol() == Protocol::uart) {
+            auto bytes = bus.take_uart_output();
+            const auto peer = uart_peers_.find(id);
+            if (peer != uart_peers_.end()) {
+                for (auto& run : bytes) {
+                    const auto offset = run.first_ns - (time_ns_ - elapsed);
+                    const auto length = run.byte_ns * (run.bytes.size() - 1);
+                    if (offset + length > UINT64_MAX - time_ns_)
+                        throw std::overflow_error("UART delivery clock exhausted");
+                    run.first_ns = time_ns_ + offset;
+                    robots_.at(peer->second).vm.bus().schedule_uart(std::move(run));
+                }
+            }
+        } else if (bus.protocol() == Protocol::i2c) {
+            for (const auto& request : bus.take_measurements())
+                result.measurements.push_back({id, request});
+        }
+    }
+    for (auto& [id, robot] : robots_) {
+        if (!config_.checksum_every_tick && !robot.debugger_attached) continue;
+        const auto vm_checksum = robot.vm.checksum();
+        if (robot.debugger_attached) robot.stats.debug_checksum = vm_checksum;
+        if (config_.checksum_every_tick) {
+            mix(id);
+            if (robot.vm.bus().protocol() == Protocol::uart) {
+                const auto peer = uart_peers_.find(id);
+                mix(peer == uart_peers_.end() ? 0 : peer->second);
+            }
+            mix(robot.remainder);
+            mix(robot.sequence);
+            mix(robot.waiting ? robot.deadline : 0);
+            mix(vm_checksum);
+        }
+    }
+    if (config_.checksum_every_tick) result.checksum = hash;
     return result;
 }
 }

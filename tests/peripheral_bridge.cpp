@@ -33,7 +33,7 @@ PeripheralResponse mock_reply(const PeripheralRequest& request, Tick ready) {
 }
 
 std::vector<uint64_t> run(uint32_t workers) {
-    PeripheralBridge bridge({10, workers});
+    PeripheralBridge bridge({10, workers, true});
     PeripheralDevice fast;
     fast.data_ready_irq = true;
     const auto shared = bridge.register_device(fast);

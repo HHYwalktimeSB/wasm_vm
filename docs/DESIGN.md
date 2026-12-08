@@ -54,3 +54,8 @@ robot_sim_cli profile controller.wasm --replay trace.txt --workers 4 --json prof
 The CLI accepts version-1 JSON files. The robot file sets capabilities. The scenario file supports tick rate, tick count, worker count, seed, one external IRQ mask per tick, and final assertions. Assertions cover final power, alarm/wake totals, emitted command count, controller status and typed memory faults. The trace records the effective configuration and boundary inputs. See TRACE_FORMAT.md for the layout.
 
 CMake's Clang integration also builds the runtime fixture, which checks initialized data, a page allocation via memory.grow, and copying bytes into that page. The initial guest profile remains a freestanding i32 WASM subset.
+# Wasm execution backend
+
+On x86-64, CMake enables the integer JIT when it finds an AsmJit package. To build with the AsmJit checkout used by Rvvm, configure with `-DROBOT_ASMJIT_SOURCE_DIR=<path-to-asmjit>`. Use `-DROBOT_ENABLE_JIT=OFF` for an interpreter-only build, or select `ExecutionMode::interpreter` when constructing a VM for comparisons.
+
+The JIT compiles straight-line integer and local-variable instructions into blocks of up to 32 Wasm instructions. Instances using the same validated module share its bounded native-code cache. A block executes when its full instruction cost fits the remaining budget. Other instructions and budget-limited block entries use the interpreter. The VM preserves the guest operand stack and instruction cursor at each block exit.

@@ -208,7 +208,7 @@ int run_scenario(std::string_view command, std::span<char*> args,
         if (header.module_hash != module_hash) throw std::invalid_argument("trace module mismatch");
     }
     if (!header.ticks || header.ticks > 1000000) throw std::invalid_argument("invalid tick count");
-    Simulation simulation({header.rate, workers});
+    Simulation simulation({header.rate, workers, true});
     if (header.protocol > 1) throw std::invalid_argument("unsupported protocol");
     RobotConfig config{header.active, header.low, header.pages, {}};
     if (header.protocol) config.controller = ControllerConfig{Protocol::abstract,

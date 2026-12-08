@@ -1,6 +1,7 @@
 #pragma once
 #include "robot_sim/simulation.hpp"
 #include <variant>
+#include <utility>
 
 namespace robot_sim {
 using DeviceId = uint64_t;
@@ -67,6 +68,7 @@ struct PeripheralStep {
     std::vector<PeripheralRequest> requests;
     std::vector<TransactionEnd> terminal;
     std::vector<RejectedInput> rejected;
+    std::vector<SensorMeasurement> measurements;
 };
 
 // Call from one coordinator thread at quiescent tick boundaries.
@@ -77,10 +79,22 @@ public:
     explicit PeripheralBridge(SimulatorConfig config);
     RobotId add_robot(const RobotConfig& config, std::shared_ptr<const Module> module);
     bool remove_robot(RobotId id);
+    void set_debugger_attached(RobotId id, bool attached) {
+        simulation_.set_debugger_attached(id, attached);
+    }
     DeviceId register_device(PeripheralDevice device);
     bool remove_device(DeviceId id);
     void connect(RobotId robot, DeviceId device);
     bool cancel(TxId id);
+    void connect_uart(RobotId first, RobotId second) { simulation_.connect_uart(first, second); }
+    void disconnect_uart(RobotId robot) { simulation_.disconnect_uart(robot); }
+    void attach_i2c(RobotId robot, uint8_t address, I2cDeviceConfig device) {
+        simulation_.attach_i2c(robot, address, std::move(device));
+    }
+    void publish_i2c(RobotId robot, uint8_t address, std::span<const uint8_t> registers,
+                     bool measurement_done = false) {
+        simulation_.publish_i2c(robot, address, registers, measurement_done);
+    }
     PeripheralStep step(PeripheralInput input = {});
     RobotSnapshot inspect(RobotId id) const { return simulation_.inspect(id); }
 private:

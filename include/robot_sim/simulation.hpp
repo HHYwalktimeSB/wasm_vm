@@ -10,6 +10,7 @@ using RobotId = uint64_t;
 struct SimulatorConfig {
     uint32_t ticks_per_second = 30;
     uint32_t workers = 1;
+    bool checksum_every_tick = false;
 };
 
 struct RobotConfig {
@@ -49,10 +50,17 @@ struct RobotSnapshot {
     std::string fault;
     std::optional<FaultKind> memory_fault;
     std::optional<uint64_t> fault_address;
+    uint64_t native_instructions = 0;
+    // VM state at the end of the last tick while a debugger was attached.
+    std::optional<uint64_t> debug_checksum;
 };
+struct SensorMeasurement { RobotId robot; I2cMeasurement request; };
+
 struct StepResult {
+    // checksum is zero unless SimulatorConfig::checksum_every_tick is enabled.
     uint64_t tick, time_ns, checksum;
     std::vector<DeviceCommand> commands;
+    std::vector<SensorMeasurement> measurements;
 };
 
 class Simulation {
@@ -61,6 +69,14 @@ public:
     ~Simulation();
     RobotId add_robot(const RobotConfig& config, std::shared_ptr<const Module> module);
     bool remove_robot(RobotId robot);
+    // The game calls this at a tick boundary when the debugger connects or disconnects.
+    void set_debugger_attached(RobotId robot, bool attached);
+    void connect_uart(RobotId first, RobotId second);
+    void disconnect_uart(RobotId robot);
+    std::span<const uint8_t> i2c_registers(RobotId robot, uint8_t address) const;
+    void attach_i2c(RobotId robot, uint8_t address, I2cDeviceConfig device);
+    void publish_i2c(RobotId robot, uint8_t address, std::span<const uint8_t> registers,
+                     bool measurement_done = false);
     StepResult step(const WorldInput& input = {});
     RobotSnapshot inspect(RobotId robot) const;
     std::span<const uint8_t> ram(RobotId robot) const;
@@ -73,6 +89,7 @@ private:
         uint64_t remainder = 0, sequence = 0, deadline = 0;
         uint32_t pending_bytes = 0, pending_direction = 0;
         bool waiting = false;
+        bool debugger_attached = false;
         std::optional<uint64_t> queued_alarm;
     };
     class WorkerPool;
@@ -81,6 +98,7 @@ private:
     uint64_t tick_ = 0, time_ns_ = 0, clock_remainder_ = 0;
     RobotId next_id_ = 1;
     std::map<RobotId, Robot> robots_;
+    std::map<RobotId, RobotId> uart_peers_;
     std::set<std::pair<uint64_t, RobotId>> alarms_;
 };
 }

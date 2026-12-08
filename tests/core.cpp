@@ -1,6 +1,7 @@
 #include "robot_sim/vm.hpp"
 #include "robot_sim/simulation.hpp"
 #include <initializer_list>
+#include <array>
 #include <fstream>
 #include <iostream>
 
@@ -38,8 +39,8 @@ static std::vector<uint64_t> simulation_test(uint32_t workers) {
         0x41,0xa4,0x80,0x80,0x80,4,0x41,4,0x36,2,0,
         0x41,0x80,0x80,0x80,0x80,4,0x41,2,0x36,2,0,
         0x41,16,0x41,5,0x3a,0,0,0x0b});
-    Simulation simulation({10, workers});
-    RobotConfig config{1000, 250, 1, ControllerConfig{}};
+    Simulation simulation({10, workers, true});
+    RobotConfig config{190, 50, 1, ControllerConfig{}};
     config.controller->dma_max_bytes = 16;
     for (unsigned i = 0; i < 100; ++i) simulation.add_robot(config, module);
     const auto first = simulation.step();
@@ -48,6 +49,7 @@ static std::vector<uint64_t> simulation_test(uint32_t workers) {
         check(first.commands[i].robot == i + 1);
         check(first.commands[i].transfer.dma_address == 16);
         check(simulation.inspect(i + 1).power == Power::sleep);
+        check(simulation.inspect(i + 1).instructions == 19);
     }
     const auto idle = simulation.step();
     check(idle.commands.empty() && simulation.inspect(1).sleeping_ticks == 1);
@@ -121,6 +123,170 @@ static void scheduling_limits() {
     check(simulation.inspect(send).pending_irq == 1 && simulation.inspect(trap).instructions == 1);
 }
 
+
+static auto serial_config(Protocol protocol) {
+    ControllerConfig config;
+    config.protocol = protocol;
+    config.bytes_per_second = 100000000;
+    config.dma_max_bytes = 256;
+    config.uart_rx_fifo = 8;
+    return config;
+}
+
+static void uart_dma_tail(bool rearm) {
+    Bus bus(1, 1);
+    bus.configure(serial_config(Protocol::uart));
+    const auto base = bus.base();
+    auto set = [&](uint32_t offset, uint32_t value) { bus.store(base + offset, 4, value); };
+    auto reg = [&](uint32_t offset) { return bus.load(base + offset, 4); };
+    set(0x154, 16);
+    set(0x158, 64);
+    set(0x15c, 1);
+    std::vector<uint8_t> input(80);
+    for (size_t i = 0; i < input.size(); ++i) input[i] = static_cast<uint8_t>(i + 1);
+    bus.schedule_uart({10, 10, input});
+    bus.advance_serial(640);
+    check(reg(0x140) == 16 && bus.pending_irq() == 64 && reg(0x16c) == 64);
+    check(bus.load(16, 1) == 1 && bus.load(79, 1) == 64);
+    set(0x140, 16);
+    if (rearm) {
+        set(0x154, 80);
+        set(0x158, 16);
+        set(0x15c, 1);
+    }
+    bus.advance_serial(800);
+    if (rearm) {
+        check(reg(0x140) == 16 && reg(0x16c) == 16 && bus.load(95, 1) == 80);
+    } else {
+        check(reg(0x140) == (2 | 32));
+        for (uint32_t i = 65; i <= 72; ++i) check(reg(0x148) == i);
+        check(reg(0x140) == 32);
+    }
+}
+
+static void i2c_sensor_transactions() {
+    Bus bus(1, 1);
+    bus.configure(serial_config(Protocol::i2c));
+    bus.attach_i2c(0x21, {{10, 20, 30, 0, 0}, false, 3, 4});
+    const auto base = bus.base();
+    auto set = [&](uint32_t offset, uint32_t value) { bus.store(base + offset, 4, value); };
+    auto reg = [&](uint32_t offset) { return bus.load(base + offset, 4); };
+    set(0x160, 0x21);
+    set(0x150, 1);
+    set(0x154, 16);
+    set(0x158, 2);
+    bus.store(0, 1, 1);
+    set(0x15c, 3);
+    bus.boundary(30, 0); // Combined transaction has entered its read phase.
+    bus.publish_i2c(0x21, std::array<uint8_t, 5>{11, 21, 31, 0, 0});
+    check(reg(0x140) == 1 && bus.load(16, 2) == 0);
+    bus.boundary(50, 0);
+    check(reg(0x164) == 1 && reg(0x140) == 128 && reg(0x16c) == 2);
+    check(bus.load(16, 2) == (20 | (30 << 8)));
+    set(0x15c, 3);
+    bus.advance_serial(100);
+    check(bus.load(16, 2) == (21 | (31 << 8)));
+
+    bus.store(0, 2, (9 << 8) | 3);
+    set(0x150, 2);
+    set(0x158, 0);
+    set(0x15c, 3);
+    bus.advance_serial(130);
+    const auto requests = bus.take_measurements();
+    check(requests.size() == 1 && requests[0].address == 0x21 && requests[0].command == 9);
+    set(0x15c, 3);
+    bus.advance_serial(160);
+    check(reg(0x164) == 3 && reg(0x168) == 1 && bus.take_measurements().empty());
+    bus.store(0, 1, 4);
+    set(0x150, 1);
+    set(0x158, 1);
+    set(0x15c, 3);
+    bus.advance_serial(200);
+    check(bus.load(16, 1) == 1);
+    bus.publish_i2c(0x21, std::array<uint8_t, 5>{12, 22, 32, 0, 0}, true);
+    set(0x15c, 3);
+    bus.advance_serial(240);
+    check(bus.load(16, 1) == 2);
+    set(0x160, 0x22);
+    set(0x15c, 3);
+    bus.advance_serial(250);
+    check(reg(0x164) == 2 && reg(0x168) == 0 && reg(0x16c) == 0);
+}
+
+
+static uint64_t uart_guest_rearm(ExecutionMode mode) {
+    Vm vm(fixture({
+        0x03,0x40,
+          0x41,0xc0,0x82,0x80,0x80,4,0x28,2,0,0x41,16,0x71,0x45,0x0d,0,
+        0x0b,
+        0x41,0xd4,0x82,0x80,0x80,4,0x41,0xd0,0,0x36,2,0,
+        0x41,0xd8,0x82,0x80,0x80,4,0x41,16,0x36,2,0,
+        0x41,0xdc,0x82,0x80,0x80,4,0x41,1,0x36,2,0,
+        0x03,0x40,
+          0x41,0xc0,0x82,0x80,0x80,4,0x28,2,0,0x41,16,0x71,0x45,0x0d,0,
+        0x0b,0x0b}), 1, mode);
+    auto& bus = vm.bus();
+    bus.configure(serial_config(Protocol::uart));
+    bus.store(bus.base() + 0x154, 4, 16);
+    bus.store(bus.base() + 0x158, 4, 64);
+    bus.store(bus.base() + 0x15c, 4, 1);
+    std::vector<uint8_t> input(80);
+    for (size_t i = 0; i < input.size(); ++i) input[i] = static_cast<uint8_t>(i + 1);
+    bus.schedule_uart({100, 100, input});
+    check(vm.run_timed(1000, 10000) == RunState::finished);
+    check(bus.load(95, 1) == 80 && bus.controller_status() == 16);
+    return vm.checksum();
+}
+
+static void i2c_host_measurement() {
+    Simulation sim({10, 2});
+    RobotConfig config{1000, 500, 1, serial_config(Protocol::i2c)};
+    const auto robot = sim.add_robot(config, fixture({
+        0x41,0,0x41,3,0x3a,0,0,
+        0x41,1,0x41,9,0x3a,0,0,
+        0x41,0xe0,0x82,0x80,0x80,4,0x41,0x21,0x36,2,0,
+        0x41,0xd0,0x82,0x80,0x80,4,0x41,2,0x36,2,0,
+        0x41,0xdc,0x82,0x80,0x80,4,0x41,3,0x36,2,0,
+        0x0b}));
+    sim.attach_i2c(robot, 0x21, {{10, 20, 30, 0, 0}, false, 3, 4});
+    const auto first = sim.step();
+    check(first.commands.empty() && first.measurements.size() == 1);
+    const auto& measurement = first.measurements.front();
+    check(measurement.robot == robot && measurement.request.address == 0x21 &&
+          measurement.request.command == 9 && sim.inspect(robot).response == 1);
+    sim.publish_i2c(robot, 0x21, std::array<uint8_t, 5>{11, 21, 31, 0, 0}, true);
+    check(sim.step().measurements.empty());
+}
+
+static std::array<uint64_t, 2> uart_link(uint32_t workers) {
+    const auto module = fixture({
+        0x41,0xc4,0x82,0x80,0x80,4,0x41,42,0x36,2,0,
+        0x03,0x40,
+          0x41,0xc0,0x82,0x80,0x80,4,0x28,2,0,0x41,4,0x71,0x45,0x0d,0,
+        0x0b,
+        0x41,0xc4,0x82,0x80,0x80,4,0x41,43,0x36,2,0,
+        0x03,0x40,
+          0x41,0xc0,0x82,0x80,0x80,4,0x28,2,0,0x41,2,0x71,0x45,0x0d,0,
+        0x0b,
+        0x41,0,0x41,0xc8,0x82,0x80,0x80,4,0x28,2,0,0x36,2,0,0x0b});
+    Simulation sim({10, workers, true});
+    RobotConfig config{1000, 500, 1, serial_config(Protocol::uart)};
+    const auto a = sim.add_robot(config, module);
+    const auto b = sim.add_robot(config, module);
+    sim.connect_uart(a, b);
+    const auto first = sim.step();
+    for (auto robot : {a, b}) {
+        check(sim.inspect(robot).status == 4 && sim.inspect(robot).state == RunState::budget);
+        check(sim.ram(robot)[0] == 0);
+    }
+    const auto second = sim.step();
+    for (auto robot : {a, b}) {
+        check(sim.inspect(robot).state == RunState::finished);
+        check(sim.ram(robot)[0] == 42 && sim.inspect(robot).status == (4 | 2));
+    }
+    return {first.checksum, second.checksum};
+}
+
 int main(int argc, char** argv) {
     if (argc == 2) {
         const auto module = fixture_bytes({
@@ -190,10 +356,27 @@ int main(int argc, char** argv) {
     check(capped.bus().load(0,4) == UINT32_MAX);
 
     auto arithmetic = fixture({0x41,0,0x41,6,0x41,7,0x6c,0x36,2,0,0x0b});
-    Vm stepped(arithmetic), straight(arithmetic);
+    Vm stepped(arithmetic, 16, ExecutionMode::interpreter), straight(arithmetic);
     check(stepped.run(3) == RunState::budget && stepped.bus().load(0,4) == 0);
     check(stepped.run(3) == RunState::finished && straight.run(6) == RunState::finished);
     check(stepped.bus().load(0,4) == 42 && straight.bus().load(0,4) == 42);
+    check(stepped.checksum() == straight.checksum());
+#ifdef ROBOT_TEST_HAS_JIT
+    check(straight.native_instructions() == 4 && stepped.native_instructions() == 0);
+#endif
+    for (const uint8_t op : {0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f,
+                             0x6a, 0x6b, 0x6c, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78}) {
+        const auto module = fixture({0x41,0,0x41,0x7d,0x41,35,op,0x36,2,0,0x0b});
+        Vm native(module), reference(module, 16, ExecutionMode::interpreter);
+        check(native.run(1) == reference.run(1)); // Resume at an interior instruction.
+        check(native.run(3) == reference.run(3));
+        check(native.checksum() == reference.checksum());
+        check(native.run(20) == reference.run(20));
+        check(native.checksum() == reference.checksum());
+#ifdef ROBOT_TEST_HAS_JIT
+        check(native.native_instructions() == 3);
+#endif
+    }
 
     auto power = fixture({
         0x41,0x80,0x80,0x80,0x80,4,0x41,1,0x36,2,0,
@@ -201,10 +384,14 @@ int main(int argc, char** argv) {
         0x41,0,0x41,42,0x36,2,0,0x0b});
     Vm sleeper(power);
     check(sleeper.run(3) == RunState::budget && sleeper.bus().power() == Power::low_power);
-    check(sleeper.run(20) == RunState::sleeping && sleeper.instructions() == 6);
+    check(sleeper.run(5) == RunState::budget && sleeper.instructions() == 8);
     check(sleeper.run(20) == RunState::sleeping && sleeper.bus().load(0,4) == 0);
     sleeper.bus().store(sleeper.bus().base(), 4, 0);
     check(sleeper.run(20) == RunState::finished && sleeper.bus().load(0,4) == 42);
+    Vm finishes_in_tick(power);
+    check(finishes_in_tick.run(20) == RunState::finished &&
+          finishes_in_tick.bus().power() == Power::sleep &&
+          finishes_in_tick.bus().load(0,4) == 42);
 
     Vm transfer(fixture({
         0x41,0x80,0x82,0x80,0x80,4,0x41,7,0x36,2,0,
@@ -220,8 +407,25 @@ int main(int argc, char** argv) {
 
     Vm trapped(fixture({0x41,0x7f,0x28,2,1,0x1a,0x0b}));
     expect_fault([&] { trapped.run(20); }, FaultKind::unmapped);
+    uart_dma_tail(true);
+    uart_dma_tail(false);
+    i2c_sensor_transactions();
+    i2c_host_measurement();
+    check(uart_guest_rearm(ExecutionMode::interpreter) == uart_guest_rearm(ExecutionMode::automatic));
+    check(uart_link(1) == uart_link(2));
     device_boundaries();
     scheduling_limits();
+    Simulation debug_sim({30, 2});
+    const auto debug_program = fixture({0x0b});
+    const auto attached = debug_sim.add_robot({}, debug_program);
+    const auto detached = debug_sim.add_robot({}, debug_program);
+    check(debug_sim.step().checksum == 0 && !debug_sim.inspect(attached).debug_checksum);
+    debug_sim.set_debugger_attached(attached, true);
+    check(debug_sim.step().checksum == 0 && debug_sim.inspect(attached).debug_checksum &&
+          !debug_sim.inspect(detached).debug_checksum);
+    debug_sim.set_debugger_attached(attached, false);
+    debug_sim.step();
+    check(!debug_sim.inspect(attached).debug_checksum);
     const auto reference = simulation_test(1);
     check(simulation_test(2) == reference && simulation_test(4) == reference);
     expect_fault([&] { trapped.run(20); }, FaultKind::unmapped);
