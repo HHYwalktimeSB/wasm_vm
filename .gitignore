@@ -1,3 +1,17 @@
 /build/
 /.vs/
 
+# Visual Studio per-user state
+*.user
+*.suo
+*.VC.db
+*.VC.opendb
+*.vsidx
+
+# Common compiler and runtime caches
+__pycache__/
+*.py[cod]
+*.obj
+*.pdb
+*.ilk
+
