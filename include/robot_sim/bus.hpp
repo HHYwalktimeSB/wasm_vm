@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <cstdint>
 #include <stdexcept>
 #include <optional>
@@ -40,13 +41,18 @@ struct I2cDeviceConfig {
     bool writable = false;
     std::optional<uint8_t> trigger_register, status_register;
     std::optional<uint16_t> writable_prefix;
+    bool latch_until_ack = false;
+    uint8_t max_command = 255;
 };
 struct I2cMeasurement {
     uint8_t address, command;
+    uint32_t slot = 0;
 };
 
 class Bus {
 public:
+    static constexpr uint32_t controller_slots = 5;
+    static constexpr uint32_t controller_stride = 0x100;
     static constexpr uint32_t page_size = 65536;
     explicit Bus(uint32_t initial, uint32_t maximum, uint32_t base = 0x40000000);
     uint64_t load(uint64_t address, unsigned width) const;
@@ -55,18 +61,19 @@ public:
     uint32_t grow(uint32_t delta);
     void connect(Pins controller, Pins peripheral, uint32_t address);
     void tick();
-    Protocol protocol() const { return protocol_; }
-    bool serial() const { return protocol_ != Protocol::abstract; }
+    Protocol protocol(uint32_t slot = 0) const;
+    bool serial() const;
     void advance_serial(uint64_t time_ns);
     std::optional<uint64_t> next_serial_event() const;
-    void schedule_uart(UartBytes bytes);
-    void clear_uart_input() { uart_input_.clear(); }
-    std::vector<UartBytes> take_uart_output();
-    std::span<const uint8_t> i2c_registers(uint8_t address) const;
-    void attach_i2c(uint8_t address, I2cDeviceConfig device);
-    void publish_i2c(uint8_t address, std::span<const uint8_t> registers, bool measurement_done = false);
-    std::vector<I2cMeasurement> take_measurements();
-    void configure(std::optional<ControllerConfig> controller);
+    void schedule_uart(UartBytes bytes, uint32_t slot = 0);
+    void clear_uart_input(uint32_t slot = 0);
+    std::vector<UartBytes> take_uart_output(uint32_t slot = 0);
+    std::span<const uint8_t> i2c_registers(uint8_t address, uint32_t slot = 0) const;
+    void attach_i2c(uint8_t address, I2cDeviceConfig device, uint32_t slot = 0);
+    void publish_i2c(uint8_t address, std::span<const uint8_t> registers,
+                     bool measurement_done = false, uint32_t slot = 0);
+    std::vector<I2cMeasurement> take_measurements(uint32_t slot = 0);
+    void configure(std::optional<ControllerConfig> controller, uint32_t slot = 0);
     std::optional<Transfer> take_request();
     void complete(uint32_t status, uint32_t response, std::span<const uint8_t> payload = {});
     void boundary(uint64_t time_ns, uint32_t irq, bool check_alarm = true);
@@ -75,12 +82,12 @@ public:
         return alarm_;
     }
     uint32_t irq_enable() const { return irq_enable_; }
-    uint32_t pending_irq() const { return irq_; }
+    uint32_t pending_irq() const;
     uint64_t mmio_accesses() const { return accesses_; }
     uint64_t alarm_count() const { return alarms_; }
     uint64_t routing_errors() const { return routing_errors_; }
-    uint32_t controller_status() const { return serial() ? serial_load(0x140) : status_; }
-    uint32_t controller_response() const { return serial() ? serial_result_ : response_; }
+    uint32_t controller_status(uint32_t slot = 0) const;
+    uint32_t controller_response(uint32_t slot = 0) const;
     uint64_t rtc_ns() const { return time_ns_; }
     uint64_t serial_time() const { return serial_now_; }
     std::span<const uint8_t> ram() const { return ram_; }
@@ -88,16 +95,22 @@ public:
     Power power() const { return power_; }
     uint32_t base() const { return base_; }
 private:
-    uint32_t serial_load(uint32_t offset) const;
-    void serial_store(uint32_t offset, uint32_t word);
-    void reset_serial();
-    void check_dma(uint32_t address, uint32_t size) const;
-    void advance_rx_dma(size_t count);
-    UartDelivery receive_uart(std::span<const uint8_t> bytes);
-    void start_uart(std::vector<uint8_t> bytes);
-    void start_i2c();
-    void advance_i2c();
-
+    struct SerialController;
+    friend class Vm;
+    bool single_i2c() const {
+        if (!serial_controllers_[0] || serial_controllers_[0]->protocol_!=Protocol::i2c) return false;
+        for (size_t i=1;i<controller_slots;++i) if (serial_controllers_[i]) return false;
+        return true;
+    }
+    // Same timestamps and DMA visibility as advance_serial for one I2C slot.
+    void advance_single_i2c(uint64_t now) {
+        if (now<serial_now_) return;
+        auto& c=*serial_controllers_[0];
+        serial_now_=c.serial_now_=now;
+        if (c.i2c_ && c.i2c_->phase_ns<=now) c.advance_i2c(ram_);
+    }
+    SerialController& serial_at(uint32_t slot);
+    const SerialController& serial_at(uint32_t slot) const;
     uint32_t mmio_offset(uint64_t address, unsigned width) const;
     bool in_ram(uint64_t address, unsigned width) const;
     std::vector<uint8_t> ram_;
@@ -116,34 +129,58 @@ private:
     bool alarm_armed_ = false;
     mutable uint64_t accesses_ = 0;
 
-    Protocol protocol_ = Protocol::abstract;
-    uint64_t serial_now_ = 0, byte_ns_ = 1;
-    uint32_t fifo_capacity_ = 16, serial_flags_ = 0;
-    uint32_t tx_address_ = 0, tx_size_ = 0, rx_address_ = 0, rx_size_ = 0;
-    uint32_t rx_count_ = 0, tx_count_ = 0, serial_result_ = 0;
-    struct RxDma { uint32_t address, size; };
-    std::optional<RxDma> rx_dma_;
-    struct WireRun { UartBytes run; size_t consumed = 0; };
-    std::optional<WireRun> uart_tx_;
-    std::deque<WireRun> uart_input_;
-    mutable std::deque<uint8_t> uart_fifo_;
-    std::vector<UartBytes> uart_output_;
-    size_t uart_output_bytes_ = 0;
+    uint64_t serial_now_ = 0;
+    struct SerialController {
+        SerialController(const ControllerConfig& config, uint32_t base, uint64_t now);
+        uint32_t serial_load(uint32_t offset) const;
+        void serial_store(uint32_t offset, uint32_t word, std::span<uint8_t> ram);
+        void reset_serial();
+        void check_dma(uint32_t address, uint32_t size, size_t ram_size) const;
+        void advance_rx_dma(size_t count);
+        UartDelivery receive_uart(std::span<const uint8_t> bytes, std::span<uint8_t> ram);
+        void start_uart(std::vector<uint8_t> bytes);
+        void start_i2c(std::span<const uint8_t> ram);
+        void advance_i2c(std::span<uint8_t> ram);
+        void advance_serial(uint64_t now, std::span<uint8_t> ram);
+        std::optional<uint64_t> next_serial_event() const;
+        void schedule_uart(UartBytes bytes);
+        std::vector<UartBytes> take_uart_output();
+        std::span<const uint8_t> i2c_registers(uint8_t address) const;
+        void attach_i2c(uint8_t address, I2cDeviceConfig device);
+        void publish_i2c(uint8_t address, std::span<const uint8_t> registers, bool measurement_done);
+        std::vector<I2cMeasurement> take_measurements();
+        void checksum(class Checksum& hash) const;
 
-    struct I2cDevice {
-        I2cDeviceConfig config;
-        size_t pointer = 0;
-        uint8_t measurement_status = 0;
+        Protocol protocol_;
+        uint32_t base_, dma_limit_, irq_ = 0, target_ = 0;
+        uint64_t serial_now_ = 0, byte_ns_ = 1;
+        uint32_t fifo_capacity_ = 16, serial_flags_ = 0;
+        uint32_t tx_address_ = 0, tx_size_ = 0, rx_address_ = 0, rx_size_ = 0;
+        uint32_t rx_count_ = 0, tx_count_ = 0, serial_result_ = 0;
+        struct RxDma { uint32_t address, size; };
+        std::optional<RxDma> rx_dma_;
+        struct WireRun { UartBytes run; size_t consumed = 0; };
+        std::optional<WireRun> uart_tx_;
+        std::deque<WireRun> uart_input_;
+        mutable std::deque<uint8_t> uart_fifo_;
+        std::vector<UartBytes> uart_output_;
+        size_t uart_output_bytes_ = 0;
+
+        struct I2cDevice {
+            I2cDeviceConfig config;
+            size_t pointer = 0;
+            uint8_t measurement_status = 0;
+        };
+        struct I2cTransaction {
+            uint64_t phase_ns;
+            uint32_t address, rx_address, rx_size;
+            std::vector<uint8_t> tx, rx;
+            bool addressed = false, reading = false;
+        };
+        std::map<uint8_t, I2cDevice> i2c_devices_;
+        std::optional<I2cTransaction> i2c_;
+        std::vector<I2cMeasurement> measurements_;
     };
-    struct I2cTransaction {
-        uint64_t phase_ns;
-        uint32_t address, rx_address, rx_size;
-        std::vector<uint8_t> tx, rx;
-        bool addressed = false, reading = false;
-    };
-    std::map<uint8_t, I2cDevice> i2c_devices_;
-    std::optional<I2cTransaction> i2c_;
-    std::vector<I2cMeasurement> measurements_;
+    std::array<std::optional<SerialController>, controller_slots> serial_controllers_;
 };
 }
-

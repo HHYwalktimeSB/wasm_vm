@@ -4,11 +4,15 @@
 #include <array>
 #include <fstream>
 #include <iostream>
+#include <source_location>
 
 using namespace robot_sim;
 
-static void check(bool ok) {
-    if (!ok) throw std::runtime_error("test assertion failed");
+static void check(bool ok, std::source_location where = std::source_location::current()) {
+    if (!ok) {
+        std::cerr << where.file_name() << ':' << where.line() << ": test assertion failed\n";
+        throw std::runtime_error("test assertion failed");
+    }
 }
 static void expect_fault(auto action, FaultKind kind) {
     try { action(); }
@@ -29,6 +33,84 @@ static auto fixture_bytes(std::initializer_list<uint8_t> code) {
 }
 
 static auto fixture(std::initializer_list<uint8_t> code) { return validate(fixture_bytes(code)); }
+
+static void debugger_test() {
+    const std::vector<uint8_t> program{
+        0,97,115,109,1,0,0,0,
+        1,4,1,0x60,0,0, 3,3,2,0,0, 5,3,1,0,1,
+        6,6,1,0x7f,1,0x41,0,0x0b,
+        7,17,1,13,'r','o','b','o','t','_','m','a','i','n','_','v','1',0,0,
+        10,22,2,
+        13,1,1,0x7f,0x41,7,0x21,0,0x10,1,0x03,0x40,0x0b,0x0b,
+        6,0,0x41,9,0x24,0,0x0b};
+    const auto module = validate(program);
+    const auto code = debug_instructions(*module, 0);
+    check(debug_function_count(*module) == 2 && code.size() == 6);
+    for (const auto& instruction : code) check(program.at(instruction.wasm_offset) == instruction.opcode);
+
+    Simulation sim({1, 2});
+    RobotConfig config{1, 1, 1, {}, DebugMode::stop_on_entry};
+    const auto robot = sim.add_robot(config, module);
+    const auto other = sim.add_robot({}, fixture({0x01,0x0b}));
+    check(!sim.debug_pause(other));
+    const auto entry = sim.inspect(robot).debug_stop.value();
+    check(entry.reason == DebugStopReason::entry && sim.inspect(robot).state == RunState::paused);
+    sim.step();
+    check(sim.inspect(other).state == RunState::finished && sim.inspect(robot).instructions == 0);
+    check(sim.inspect(robot).power == Power::active && sim.inspect(robot).rtc_ns > 0);
+
+    const std::array breakpoints{ExecutionLocation{0, 2}};
+    const std::array invalid{ExecutionLocation{0, 6}};
+    check(sim.set_breakpoints(robot, breakpoints) && !sim.set_breakpoints(robot, invalid));
+    check(sim.debug_resume(robot, entry.id));
+    check(!sim.debug_snapshot(robot, entry.id));
+    for (unsigned i = 0; i < 3; ++i) sim.step();
+    const auto call = sim.inspect(robot).debug_stop.value();
+    const auto before = sim.debug_snapshot(robot, call.id).value();
+    check(call.reason == DebugStopReason::breakpoint && call.location == breakpoints[0]);
+    check(before.instructions == 2 && before.frames[0].locals == std::vector<uint32_t>{7});
+    check(!sim.debug_resume(robot, entry.id));
+    check(sim.debug_resume(robot, call.id, DebugResume::step_into));
+    sim.step();
+    const auto callee = sim.inspect(robot).debug_stop.value();
+    const auto inside = sim.debug_snapshot(robot, callee.id).value();
+    check(callee.location == ExecutionLocation{1, 0} && inside.frames.size() == 2);
+    check(inside.frames[1].location == ExecutionLocation{0, 3});
+    check(sim.debug_resume(robot, callee.id, DebugResume::step_out));
+    for (unsigned i = 0; i < 3; ++i) sim.step();
+    const auto after = sim.inspect(robot).debug_stop.value();
+    check(after.location == ExecutionLocation{0, 3});
+    check(sim.debug_snapshot(robot, after.id)->globals == std::vector<uint32_t>{9});
+    check(sim.debug_read_ram(robot, after.id, 0, 1).value() == std::vector<uint8_t>{0});
+    check(!sim.debug_read_ram(robot, after.id, Bus::page_size, 1));
+    check(!sim.debug_read_ram(robot, call.id, 0, 1));
+    check(sim.debug_resume(robot, after.id));
+    for (unsigned i = 0; i < 3; ++i) sim.step();
+    check(sim.inspect(robot).state == RunState::finished && !sim.inspect(robot).debug_stop);
+
+    const auto trap = sim.add_robot(config, fixture({0x00,0x0b}));
+    check(sim.debug_resume(trap, sim.inspect(trap).debug_stop->id));
+    sim.step();
+    const auto fault = sim.inspect(trap);
+    check(!fault.fault.empty() && fault.debug_stop->reason == DebugStopReason::trap);
+    check(fault.debug_stop->location == ExecutionLocation{0, 0});
+    check(!sim.debug_resume(trap, fault.debug_stop->id));
+
+    Vm over(module, 1, ExecutionMode::automatic, DebugMode::enabled);
+    check(over.set_breakpoints(breakpoints) && over.run(10) == RunState::paused);
+    check(over.debug_resume(over.debug_stop()->id, DebugResume::step_over));
+    check(over.run(10) == RunState::paused);
+    check(over.debug_stop()->location == ExecutionLocation{0, 3});
+    check(over.native_instructions() == 0);
+
+    Vm loop(fixture({0x03,0x40,0x0c,0,0x0b,0x0b}), 1,
+            ExecutionMode::interpreter, DebugMode::enabled);
+    const std::array loop_breakpoint{ExecutionLocation{0, 1}};
+    check(loop.set_breakpoints(loop_breakpoint) && loop.run(10) == RunState::paused);
+    const auto first_hit = loop.debug_stop()->id;
+    check(loop.debug_resume(first_hit) && loop.run(10) == RunState::paused);
+    check(loop.debug_stop()->id != first_hit && loop.instructions() == 2);
+}
 
 static std::vector<uint64_t> simulation_test(uint32_t workers) {
     const auto module = fixture({
@@ -300,6 +382,11 @@ int main(int argc, char** argv) {
         output.write(reinterpret_cast<const char*>(module.data()), module.size());
         output.close();
         return output ? 0 : 1;
+    }
+    try { debugger_test(); }
+    catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
     }
     Bus bus(1, 2);
     for (unsigned width : {1, 2, 4, 8}) {

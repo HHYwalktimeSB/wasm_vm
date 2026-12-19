@@ -1,68 +1,9 @@
 #include "robot_sim/simulation.hpp"
+#include "robot_sim/worker_pool.hpp"
 #include <algorithm>
-#include <atomic>
-#include <condition_variable>
-#include <functional>
-#include <mutex>
 #include <set>
-#include <system_error>
-#include <thread>
 
 namespace robot_sim {
-class Simulation::WorkerPool {
-public:
-    explicit WorkerPool(uint32_t count) {
-        threads_.reserve(count - 1);
-        for (uint32_t i = 1; i < count; ++i) {
-            try {
-                threads_.emplace_back([this](std::stop_token stop) { worker(stop); });
-            } catch (const std::system_error&) {
-                break;
-            }
-        }
-    }
-
-    void run(const std::function<void()>& task, size_t jobs) {
-        if (jobs <= 1 || threads_.empty()) {
-            task();
-            return;
-        }
-        {
-            std::lock_guard lock(mutex_);
-            task_ = &task;
-            outstanding_ = threads_.size();
-            ++generation_;
-        }
-        ready_.notify_all();
-        task();
-        std::unique_lock lock(mutex_);
-        done_.wait(lock, [&] { return !outstanding_; });
-    }
-
-private:
-    void worker(std::stop_token stop) {
-        uint64_t seen = 0;
-        std::unique_lock lock(mutex_);
-        while (ready_.wait(lock, stop, [&] { return generation_ != seen; })) {
-            if (stop.stop_requested()) return;
-            seen = generation_;
-            const auto* task = task_;
-            lock.unlock();
-            (*task)();
-            lock.lock();
-            if (!--outstanding_) done_.notify_one();
-        }
-    }
-
-    std::mutex mutex_;
-    std::condition_variable_any ready_;
-    std::condition_variable done_;
-    uint64_t generation_ = 0;
-    size_t outstanding_ = 0;
-    const std::function<void()>* task_ = nullptr;
-    std::vector<std::jthread> threads_;
-};
-
 Simulation::Simulation(SimulatorConfig config) : config_(config) {
     if (!config.workers || config.workers > 64 ||
         !config.ticks_per_second || config.ticks_per_second > 1000000000)
@@ -73,8 +14,12 @@ Simulation::Simulation(SimulatorConfig config) : config_(config) {
 Simulation::~Simulation() = default;
 
 Simulation::Robot::Robot(const RobotConfig& cfg, std::shared_ptr<const Module> module)
-    : config(cfg), vm(std::move(module), cfg.ram_pages) {
+    : config(cfg), vm(std::move(module), cfg.ram_pages, cfg.execution, cfg.debug) {
     vm.bus().configure(cfg.controller);
+    if (cfg.additional_controllers.size() >= Bus::controller_slots)
+        throw std::invalid_argument("too many controllers");
+    for (uint32_t i = 0; i < cfg.additional_controllers.size(); ++i)
+        vm.bus().configure(cfg.additional_controllers[i], i + 1);
 }
 
 RobotId Simulation::add_robot(const RobotConfig& config, std::shared_ptr<const Module> module) {
@@ -86,50 +31,56 @@ RobotId Simulation::add_robot(const RobotConfig& config, std::shared_ptr<const M
     return next_id_++;
 }
 
-void Simulation::connect_uart(RobotId first, RobotId second) {
-    if (first == second || robots_.at(first).vm.bus().protocol() != Protocol::uart ||
-        robots_.at(second).vm.bus().protocol() != Protocol::uart ||
-        uart_peers_.contains(first) || uart_peers_.contains(second))
+void Simulation::connect_uart(RobotId first, RobotId second, uint32_t first_slot, uint32_t second_slot) {
+    const UartEndpoint a{first, first_slot}, b{second, second_slot};
+    if (a == b || robots_.at(first).vm.bus().protocol(first_slot) != Protocol::uart ||
+        robots_.at(second).vm.bus().protocol(second_slot) != Protocol::uart ||
+        uart_peers_.contains(a) || uart_peers_.contains(b))
         throw std::invalid_argument("UART links require two free UART controllers");
-    uart_peers_.emplace(first, second);
+    uart_peers_.emplace(a, b);
     try {
-        uart_peers_.emplace(second, first);
+        uart_peers_.emplace(b, a);
     } catch (...) {
-        uart_peers_.erase(first);
+        uart_peers_.erase(a);
         throw;
     }
 }
 
-void Simulation::disconnect_uart(RobotId id) {
-    auto link = uart_peers_.find(id);
+void Simulation::disconnect_uart(RobotId id, uint32_t slot) {
+    auto link = uart_peers_.find({id, slot});
     if (link == uart_peers_.end()) return;
-    const auto peer = link->second;
-    robots_.at(id).vm.bus().clear_uart_input();
-    robots_.at(peer).vm.bus().clear_uart_input();
+    const auto [peer, peer_slot] = link->second;
+    robots_.at(id).vm.bus().clear_uart_input(slot);
+    robots_.at(peer).vm.bus().clear_uart_input(peer_slot);
     uart_peers_.erase(link);
-    uart_peers_.erase(peer);
+    uart_peers_.erase({peer, peer_slot});
 }
 
-std::span<const uint8_t> Simulation::i2c_registers(RobotId robot, uint8_t address) const {
-    return robots_.at(robot).vm.bus().i2c_registers(address);
+std::span<const uint8_t> Simulation::i2c_registers(RobotId robot, uint8_t address, uint32_t slot) const {
+    return robots_.at(robot).vm.bus().i2c_registers(address, slot);
 }
 
-void Simulation::attach_i2c(RobotId robot, uint8_t address, I2cDeviceConfig device) {
-    robots_.at(robot).vm.bus().attach_i2c(address, std::move(device));
+void Simulation::attach_i2c(RobotId robot, uint8_t address, I2cDeviceConfig device, uint32_t slot) {
+    robots_.at(robot).vm.bus().attach_i2c(address, std::move(device), slot);
 }
 
 void Simulation::publish_i2c(RobotId robot, uint8_t address, std::span<const uint8_t> registers,
-                             bool measurement_done) {
-    robots_.at(robot).vm.bus().publish_i2c(address, registers, measurement_done);
+                             bool measurement_done, uint32_t slot) {
+    robots_.at(robot).vm.bus().publish_i2c(address, registers, measurement_done, slot);
 }
 
 bool Simulation::remove_robot(RobotId id) {
     const auto found = robots_.find(id);
     if (found == robots_.end()) return false;
     if (const auto alarm = found->second.queued_alarm) alarms_.erase({*alarm, id});
-    disconnect_uart(id);
+    for (uint32_t slot = 0; slot < Bus::controller_slots; ++slot) disconnect_uart(id, slot);
     robots_.erase(found);
     return true;
+}
+
+ExecutionState Simulation::execution_state(RobotId id) const {
+    const auto& r=robots_.at(id);
+    return {r.stats.state,r.vm.instructions(),r.vm.native_instructions(),r.stats.fault};
 }
 
 RobotSnapshot Simulation::inspect(RobotId id) const {
@@ -137,7 +88,12 @@ RobotSnapshot Simulation::inspect(RobotId id) const {
     const auto& bus = robot.vm.bus();
     auto snapshot = robot.stats;
     snapshot.power = bus.power();
-    if (snapshot.state == RunState::sleeping && snapshot.power != Power::sleep)
+    snapshot.debug_stop = robot.vm.debug_stop();
+    if (snapshot.debug_stop && snapshot.debug_stop->reason != DebugStopReason::trap)
+        snapshot.state = RunState::paused;
+    else if (snapshot.state == RunState::paused)
+        snapshot.state = snapshot.power == Power::sleep ? RunState::sleeping : RunState::budget;
+    else if (snapshot.state == RunState::sleeping && snapshot.power != Power::sleep)
         snapshot.state = RunState::budget;
     snapshot.instructions = robot.vm.instructions();
     snapshot.native_instructions = robot.vm.native_instructions();
@@ -158,9 +114,29 @@ void Simulation::set_debugger_attached(RobotId id, bool attached) {
     if (!attached) robot.stats.debug_checksum.reset();
 }
 
+bool Simulation::set_breakpoints(RobotId id, std::span<const ExecutionLocation> locations) {
+    return robots_.at(id).vm.set_breakpoints(locations);
+}
+
+bool Simulation::debug_pause(RobotId id) { return robots_.at(id).vm.debug_pause(); }
+
+bool Simulation::debug_resume(RobotId id, uint64_t stop_id, DebugResume mode) {
+    return robots_.at(id).vm.debug_resume(stop_id, mode);
+}
+
+std::optional<DebugSnapshot> Simulation::debug_snapshot(RobotId id, uint64_t stop_id) const {
+    return robots_.at(id).vm.debug_snapshot(stop_id);
+}
+
+std::optional<std::vector<uint8_t>> Simulation::debug_read_ram(RobotId id, uint64_t stop_id,
+                                                               size_t address, size_t count) const {
+    return robots_.at(id).vm.debug_read_ram(stop_id, address, count);
+}
+
 std::span<const uint8_t> Simulation::ram(RobotId id) const { return robots_.at(id).vm.bus().ram(); }
 
-StepResult Simulation::step(const WorldInput& input) {
+StepResult Simulation::step(const WorldInput& input,VmProbe* probe) {
+    if (probe && robots_.size()!=1) throw std::invalid_argument("probe requires one robot");
     const uint64_t nanos = 1000000000 + clock_remainder_;
     const auto elapsed = nanos / config_.ticks_per_second;
     if (elapsed > UINT64_MAX - time_ns_ || tick_ >= UINT64_MAX - UINT32_MAX)
@@ -197,8 +173,14 @@ StepResult Simulation::step(const WorldInput& input) {
     StepResult result{++tick_, time_ns_ += elapsed, 0, {}, {}};
     clock_remainder_ = nanos % config_.ticks_per_second;
     std::vector<Robot*> runnable;
-    runnable.reserve(robots_.size());
-    result.commands.reserve(robots_.size());
+    // Fleet sessions already execute inside a worker pool. Avoid per-tick
+    // allocations for a single runnable VM and usually empty command list.
+    const bool single=robots_.size()==1 && robots_.begin()->second.config.execution==ExecutionMode::fleet;
+    Robot* only=nullptr;
+    if (!single) {
+        runnable.reserve(robots_.size());
+        result.commands.reserve(robots_.size());
+    }
     for (auto& [id, robot] : robots_) {
         auto& bus = robot.vm.bus();
         if (robot.waiting && tick_ >= robot.deadline) {
@@ -211,6 +193,13 @@ StepResult Simulation::step(const WorldInput& input) {
         bus.boundary(time_ns_ - elapsed, irq == irq_masks.end() ? 0 : irq->second, false);
         if (old_power == Power::sleep && bus.power() != Power::sleep) ++robot.stats.wakes;
         if (!robot.stats.fault.empty() || robot.stats.state == RunState::finished) continue;
+        if (robot.vm.debug_stop()) {
+            const auto rate = bus.power() == Power::active ? robot.config.active_cu_per_second
+                                                          : robot.config.low_power_cu_per_second;
+            if (bus.power() != Power::sleep)
+                robot.remainder = (rate + robot.remainder) % config_.ticks_per_second;
+            continue;
+        }
         switch (bus.power()) {
         case Power::sleep:
             robot.stats.state = RunState::sleeping;
@@ -226,16 +215,17 @@ StepResult Simulation::step(const WorldInput& input) {
             robot.stats.low_power_ns += elapsed;
             break;
         }
-        runnable.push_back(&robot);
+        if (single) only=&robot;
+        else runnable.push_back(&robot);
     }
     const auto execute_robot = [&](size_t index) {
-        auto& robot = *runnable[index];
+        auto& robot = *(single ? only : runnable[index]);
         const auto rate = robot.vm.bus().power() == Power::active ?
             robot.config.active_cu_per_second : robot.config.low_power_cu_per_second;
         const auto total = rate + robot.remainder;
         robot.remainder = total % config_.ticks_per_second;
         try {
-            robot.stats.state = robot.vm.run_timed(total / config_.ticks_per_second, elapsed);
+            robot.stats.state = robot.vm.run_timed(total / config_.ticks_per_second, elapsed,probe);
         } catch (const Fault& fault) {
             robot.stats.fault = fault.what();
             robot.stats.memory_fault = fault.kind;
@@ -244,21 +234,8 @@ StepResult Simulation::step(const WorldInput& input) {
             robot.stats.fault = fault.what();
         }
     };
-    if (config_.workers == 1 || runnable.size() <= 1) {
-        for (size_t index = 0; index < runnable.size(); ++index) execute_robot(index);
-    } else {
-        // Keep enough chunks for workers to load balance, even when VM costs differ.
-        const size_t chunk = std::clamp(runnable.size() / (8 * config_.workers), size_t{1}, size_t{4});
-        std::atomic_size_t next{0};
-        const auto execute = [&] {
-            for (auto start = next.fetch_add(chunk, std::memory_order_relaxed); start < runnable.size();
-                 start = next.fetch_add(chunk, std::memory_order_relaxed)) {
-                const auto end = std::min(start + chunk, runnable.size());
-                for (auto index = start; index < end; ++index) execute_robot(index);
-            }
-        };
-        workers_->run(execute, runnable.size());
-    }
+    if (only) execute_robot(0);
+    else workers_->parallel_for(runnable.size(), execute_robot);
     uint64_t hash = 14695981039346656037ull;
     auto mix = [&](uint64_t value) {
         for (int i = 0; i < 8; ++i) {
@@ -307,22 +284,24 @@ StepResult Simulation::step(const WorldInput& input) {
     // The only cross-worker UART handoff is at the tick boundary. Preserve wire spacing.
     for (auto& [id, robot] : robots_) {
         auto& bus = robot.vm.bus();
-        if (bus.protocol() == Protocol::uart) {
-            auto bytes = bus.take_uart_output();
-            const auto peer = uart_peers_.find(id);
-            if (peer != uart_peers_.end()) {
-                for (auto& run : bytes) {
-                    const auto offset = run.first_ns - (time_ns_ - elapsed);
-                    const auto length = run.byte_ns * (run.bytes.size() - 1);
-                    if (offset + length > UINT64_MAX - time_ns_)
-                        throw std::overflow_error("UART delivery clock exhausted");
-                    run.first_ns = time_ns_ + offset;
-                    robots_.at(peer->second).vm.bus().schedule_uart(std::move(run));
-                }
+        for (uint32_t slot = 0; slot <= robot.config.additional_controllers.size(); ++slot) {
+            if (bus.protocol(slot) == Protocol::i2c) {
+                for (const auto& request : bus.take_measurements(slot))
+                    result.measurements.push_back({id, request});
             }
-        } else if (bus.protocol() == Protocol::i2c) {
-            for (const auto& request : bus.take_measurements())
-                result.measurements.push_back({id, request});
+            if (bus.protocol(slot) != Protocol::uart) continue;
+            auto bytes = bus.take_uart_output(slot);
+            const auto peer = uart_peers_.find({id, slot});
+            if (peer == uart_peers_.end()) continue;
+            const auto [peer_id, peer_slot] = peer->second;
+            for (auto& run : bytes) {
+                const auto offset = run.first_ns - (time_ns_ - elapsed);
+                const auto length = run.byte_ns * (run.bytes.size() - 1);
+                if (offset + length > UINT64_MAX - time_ns_)
+                    throw std::overflow_error("UART delivery clock exhausted");
+                run.first_ns = time_ns_ + offset;
+                robots_.at(peer_id).vm.bus().schedule_uart(std::move(run), peer_slot);
+            }
         }
     }
     for (auto& [id, robot] : robots_) {
@@ -331,9 +310,12 @@ StepResult Simulation::step(const WorldInput& input) {
         if (robot.debugger_attached) robot.stats.debug_checksum = vm_checksum;
         if (config_.checksum_every_tick) {
             mix(id);
-            if (robot.vm.bus().protocol() == Protocol::uart) {
-                const auto peer = uart_peers_.find(id);
-                mix(peer == uart_peers_.end() ? 0 : peer->second);
+            for (uint32_t slot = 0; slot <= robot.config.additional_controllers.size(); ++slot) {
+                if (robot.vm.bus().protocol(slot) != Protocol::uart) continue;
+                const auto peer = uart_peers_.find({id, slot});
+                mix(peer == uart_peers_.end() ? 0 : peer->second.first);
+                if (slot || (peer != uart_peers_.end() && peer->second.second))
+                    mix(peer == uart_peers_.end() ? 0 : peer->second.second);
             }
             mix(robot.remainder);
             mix(robot.sequence);
@@ -345,4 +327,3 @@ StepResult Simulation::step(const WorldInput& input) {
     return result;
 }
 }
-

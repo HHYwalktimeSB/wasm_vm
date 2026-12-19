@@ -11,6 +11,9 @@ set(ROBOT_ASMJIT_SOURCE_DIR "" CACHE PATH "Optional path to an AsmJit source che
 if(ROBOT_ENABLE_JIT AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
    CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$" AND
    NOT CMAKE_GENERATOR_PLATFORM MATCHES "^[Aa][Rr][Mm]")
+  if(NOT ROBOT_ASMJIT_SOURCE_DIR AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/asmjit/CMakeLists.txt")
+    set(ROBOT_ASMJIT_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/asmjit")
+  endif()
   if(ROBOT_ASMJIT_SOURCE_DIR)
     set(ASMJIT_STATIC ON)
     add_subdirectory("${ROBOT_ASMJIT_SOURCE_DIR}" asmjit EXCLUDE_FROM_ALL)
@@ -118,6 +121,29 @@ if(BUILD_TESTING AND ROBOT_TEST_C_GUEST)
   target_link_libraries(robot_mock_device_tests PRIVATE robot_sim_core)
   add_dependencies(robot_mock_device_tests robot_driver_guests)
   add_test(NAME c_mock_devices COMMAND robot_mock_device_tests ${driver_guests})
+  foreach(driver IN ITEMS radio_driver range_driver multi_controller)
+    set(module "${CMAKE_CURRENT_BINARY_DIR}/${driver}.wasm")
+    set(device_header sdk/c/robot_sensors.h)
+    if(driver STREQUAL "radio_driver")
+      set(device_header sdk/c/robot_radio.h)
+    endif()
+    add_custom_command(OUTPUT "${module}"
+      COMMAND "${CMAKE_COMMAND}" "-DCLANG=${ROBOT_CLANG}"
+        "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/${driver}.c"
+        "-DOUTPUT=${module}" -P "${CMAKE_CURRENT_SOURCE_DIR}/sdk/c/build_guest.cmake"
+      DEPENDS tests/${driver}.c ${device_header} include/robot_sim/sensor_registers.h
+        sdk/c/robot_serial.h sdk/c/robot_irq.h sdk/c/robot_mmio.h sdk/c/build_guest.cmake
+      VERBATIM)
+    list(APPEND protocol_guests "${module}")
+  endforeach()
+  add_custom_target(robot_protocol_guests DEPENDS ${protocol_guests})
+  add_dependencies(robot_mock_device_tests robot_protocol_guests)
+  add_test(NAME c_radio_driver COMMAND robot_mock_device_tests --radio
+    "${CMAKE_CURRENT_BINARY_DIR}/radio_driver.wasm")
+  add_test(NAME c_range_driver COMMAND robot_mock_device_tests --range
+    "${CMAKE_CURRENT_BINARY_DIR}/range_driver.wasm")
+  add_test(NAME c_multi_controller COMMAND robot_mock_device_tests --multi-controller
+    "${CMAKE_CURRENT_BINARY_DIR}/multi_controller.wasm")
   find_package(Python3 3.10 QUIET COMPONENTS Interpreter)
   if(Python3_Interpreter_FOUND)
     set(python_c "${CMAKE_CURRENT_BINARY_DIR}/python_robot.c")

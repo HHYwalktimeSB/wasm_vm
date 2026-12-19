@@ -35,9 +35,15 @@ A transmit request contains the complete RAM snapshot captured at the boundary w
 
 ## UART and I²C
 
-Select `Protocol::uart` or `Protocol::i2c` in the VM's existing controller slot.
-The abstract-protocol registers are available on VMs configured for the abstract protocol.
-The host sets a wire byte rate (including framing overhead) and DMA buffer limit.
+The host sets slot 0 with `RobotConfig::controller` and slots 1–4 with
+`RobotConfig::additional_controllers` in order. Each slot uses one protocol.
+UART and I²C can occupy any slot. The abstract host-transaction protocol uses
+slot 0. Multiple slots may use the same serial protocol.
+
+The offsets below are for slot 0. Add `slot * 0x100` for each other slot.
+Unconfigured additional slots are unmapped. Each slot has its own wire byte
+rate (including framing overhead), DMA registers and limit, and device state.
+Slots share guest RAM. Use distinct buffers for overlapping DMA operations.
 Serial events advance at guest instruction boundaries and while the VM is idle.
 Guest software can poll the pending register or use the optional IRQ entry. Wake scheduling
 still uses tick boundaries.
@@ -51,25 +57,32 @@ still uses tick boundaries.
 | 0x154, 0x158 | R/W | RX RAM address and byte count. |
 | 0x15c | W | 0 resets the controller, 1 starts UART RX DMA, 2 starts UART TX DMA, 3 starts I²C, and 4 cancels UART RX DMA while preserving its partial count and data. |
 | 0x160 | R/W | I²C 7-bit slave address. |
-| 0x164 | R | I²C result. 0 none, 1 success, 2 address NACK, 3 data NACK. |
+| 0x164 | R | I²C result. 0 none, 1 success, 2 address NACK, 3 data NACK, 4 latched device busy. |
 | 0x168, 0x16c | R | TX and RX byte counts for the current or last operation. I²C TX count counts acknowledged payload bytes, excluding addresses. |
 
-IRQ bits 4 through 8 signal UART FIFO becoming nonempty, UART TX done, UART
+In slot 0, IRQ bits 4 through 8 signal UART FIFO becoming nonempty, UART TX done, UART
 RX DMA done, serial rejection or RX overrun, and I²C transaction done,
-respectively. IRQ acknowledgements and device status acknowledgements are independent.
+respectively. For slot N, shift the mask left by `5 * N`. These masks apply to
+the global pending, delivery, and wake registers. IRQ acknowledgements and
+device status acknowledgements are independent.
 
-`Simulation::connect_uart` and `PeripheralBridge::connect_uart` connect two UART
-controllers in full duplex. Each transmitting controller captures a DMA source buffer
+`Simulation::connect_uart(a, b, a_slot, b_slot)` and `PeripheralBridge::connect_uart`
+connect two UART endpoints in full duplex. The slot arguments default to zero.
+Each transmitting controller captures a DMA source buffer
 at start. It emits bytes at the configured wire rate. Output from one tick is delivered
 in the next tick at the corresponding offsets, independent of worker scheduling.
-The next-tick buffer accepts up to 65,536 transmitted bytes per transmitting robot
+The next-tick buffer accepts up to 65,536 transmitted bytes per transmitting controller
 per tick. RX DMA consumes the oldest FIFO bytes at start and then receives incoming
 bytes until its count is satisfied. Excess bytes stay in the FIFO up to the configured
 capacity. Overrun drops new excess bytes. Reset cancels local work and clears FIFO
 and status. Already emitted bytes are still delivered. Disconnect drops undelivered
 input from that link.
 
-I²C currently models a single master and simulator-owned register devices. A nonzero
+A slot argument on the host I²C attach and publish APIs selects the bus. Triggered
+measurement requests include their originating slot. Devices on separate buses
+can have identical addresses.
+
+Each I²C slot models a single master and simulator-owned register devices. A nonzero
 TX length writes the register index in the first byte, followed by any register data.
 A nonzero RX length reads from the current register index, optionally after a repeated
 start. Each address or payload byte takes one wire slot. A read snapshots the register
@@ -85,6 +98,12 @@ the status register to 1 (busy). A second trigger while busy returns data NACK.
 Publish the completed sample with `measurement_done=true` to set status 2 (ready).
 Its initial status is 0.
 
+Devices opting into `latch_until_ack` accept triggers from 1 through
+`max_command`. While busy, register writes including parameter writes return
+result 4 (`ROBOT_IO_DEVICE_BUSY`) before modifying the payload. Register-pointer
+selection and reads remain available. This is a completed transaction, distinct
+from the controller's in-progress `ROBOT_IO_BUSY` polling result.
+
 
 ## C SDK and engine-free device fixtures
 
@@ -92,6 +111,15 @@ Its initial status is 0.
 |---|---|---|
 | `robot_devices.h` | `robot_motor_set_rpm`, `robot_motor_read_feedback`, `robot_radar_scan` | `examples/mock_devices.c` |
 | `robot_serial.h` | `robot_uart_send`, `robot_uart_try_read`, `robot_i2c_transfer` | `examples/uart_driver.c` |
+| `robot_radio.h` | `robot_radio_send`, `robot_radio_try_receive` | [Radio protocol v1](RADIO_PROTOCOL.md) |
+| `robot_sensors.h` | `robot_range_read` | [Sensor protocol v1](SENSOR_PROTOCOL.md) |
+
+The serial, radio, and range APIs provide `_on(slot, ...)` variants. The original
+functions use slot 0. For example, `robot_radio_send_on(1, ...)` sends on UART
+slot 1 while `robot_range_read(ROBOT_SENSOR_RANGE_ADDRESS, &sample)` uses I²C
+slot 0. Pass slot-0 IRQ flags to `robot_serial_ack_on`, which shifts them for
+the selected slot. Use `ROBOT_CONTROLLER_IRQ(slot, mask)` when configuring IRQ
+delivery or wake masks directly.
 | `robot_irq.h` | `robot_irq_set_enabled`, `robot_irq_acknowledge` | UART example for normal use, `examples/irq.c` for the non-nesting test |
 | `robot_mmio.h` | Abstract controller registers | `examples/controller.c` |
 

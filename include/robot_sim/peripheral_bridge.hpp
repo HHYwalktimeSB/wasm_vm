@@ -82,18 +82,34 @@ public:
     void set_debugger_attached(RobotId id, bool attached) {
         simulation_.set_debugger_attached(id, attached);
     }
+    bool set_breakpoints(RobotId id, std::span<const ExecutionLocation> locations) {
+        return simulation_.set_breakpoints(id, locations);
+    }
+    bool debug_pause(RobotId id) { return simulation_.debug_pause(id); }
+    bool debug_resume(RobotId id, uint64_t stop_id, DebugResume mode = DebugResume::run) {
+        return simulation_.debug_resume(id, stop_id, mode);
+    }
+    std::optional<DebugSnapshot> debug_snapshot(RobotId id, uint64_t stop_id) const {
+        return simulation_.debug_snapshot(id, stop_id);
+    }
+    std::optional<std::vector<uint8_t>> debug_read_ram(RobotId id, uint64_t stop_id,
+                                                       size_t address, size_t count) const {
+        return simulation_.debug_read_ram(id, stop_id, address, count);
+    }
     DeviceId register_device(PeripheralDevice device);
     bool remove_device(DeviceId id);
     void connect(RobotId robot, DeviceId device);
     bool cancel(TxId id);
-    void connect_uart(RobotId first, RobotId second) { simulation_.connect_uart(first, second); }
-    void disconnect_uart(RobotId robot) { simulation_.disconnect_uart(robot); }
-    void attach_i2c(RobotId robot, uint8_t address, I2cDeviceConfig device) {
-        simulation_.attach_i2c(robot, address, std::move(device));
+    void connect_uart(RobotId first, RobotId second, uint32_t first_slot = 0, uint32_t second_slot = 0) {
+        simulation_.connect_uart(first, second, first_slot, second_slot);
+    }
+    void disconnect_uart(RobotId robot, uint32_t slot = 0) { simulation_.disconnect_uart(robot, slot); }
+    void attach_i2c(RobotId robot, uint8_t address, I2cDeviceConfig device, uint32_t slot = 0) {
+        simulation_.attach_i2c(robot, address, std::move(device), slot);
     }
     void publish_i2c(RobotId robot, uint8_t address, std::span<const uint8_t> registers,
-                     bool measurement_done = false) {
-        simulation_.publish_i2c(robot, address, registers, measurement_done);
+                     bool measurement_done = false, uint32_t slot = 0) {
+        simulation_.publish_i2c(robot, address, registers, measurement_done, slot);
     }
     PeripheralStep step(PeripheralInput input = {});
     RobotSnapshot inspect(RobotId id) const { return simulation_.inspect(id); }
@@ -132,4 +148,3 @@ private:
     std::vector<Completion> route_failures_;
 };
 }
-

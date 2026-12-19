@@ -5,6 +5,7 @@
 #include <string>
 
 namespace robot_sim {
+class WorkerPool;
 using RobotId = uint64_t;
 
 struct SimulatorConfig {
@@ -18,6 +19,9 @@ struct RobotConfig {
     uint64_t low_power_cu_per_second = 50000;
     uint32_t ram_pages = 16;
     std::optional<ControllerConfig> controller;
+    DebugMode debug = DebugMode::disabled;
+    std::vector<ControllerConfig> additional_controllers;
+    ExecutionMode execution = ExecutionMode::automatic;
 };
 
 struct Completion {
@@ -53,8 +57,14 @@ struct RobotSnapshot {
     uint64_t native_instructions = 0;
     // VM state at the end of the last tick while a debugger was attached.
     std::optional<uint64_t> debug_checksum;
+    std::optional<DebugStop> debug_stop;
 };
 struct SensorMeasurement { RobotId robot; I2cMeasurement request; };
+struct ExecutionState {
+    RunState state;
+    uint64_t instructions, native_instructions;
+    std::string fault;
+};
 
 struct StepResult {
     // checksum is zero unless SimulatorConfig::checksum_every_tick is enabled.
@@ -71,13 +81,21 @@ public:
     bool remove_robot(RobotId robot);
     // The game calls this at a tick boundary when the debugger connects or disconnects.
     void set_debugger_attached(RobotId robot, bool attached);
-    void connect_uart(RobotId first, RobotId second);
-    void disconnect_uart(RobotId robot);
-    std::span<const uint8_t> i2c_registers(RobotId robot, uint8_t address) const;
-    void attach_i2c(RobotId robot, uint8_t address, I2cDeviceConfig device);
+    // Use these from the simulation coordinator between calls to step().
+    bool set_breakpoints(RobotId robot, std::span<const ExecutionLocation> locations);
+    bool debug_pause(RobotId robot);
+    bool debug_resume(RobotId robot, uint64_t stop_id, DebugResume mode = DebugResume::run);
+    std::optional<DebugSnapshot> debug_snapshot(RobotId robot, uint64_t stop_id) const;
+    std::optional<std::vector<uint8_t>> debug_read_ram(RobotId robot, uint64_t stop_id,
+                                                       size_t address, size_t count) const;
+    void connect_uart(RobotId first, RobotId second, uint32_t first_slot = 0, uint32_t second_slot = 0);
+    void disconnect_uart(RobotId robot, uint32_t slot = 0);
+    std::span<const uint8_t> i2c_registers(RobotId robot, uint8_t address, uint32_t slot = 0) const;
+    void attach_i2c(RobotId robot, uint8_t address, I2cDeviceConfig device, uint32_t slot = 0);
     void publish_i2c(RobotId robot, uint8_t address, std::span<const uint8_t> registers,
-                     bool measurement_done = false);
-    StepResult step(const WorldInput& input = {});
+                     bool measurement_done = false, uint32_t slot = 0);
+    StepResult step(const WorldInput& input = {},VmProbe* probe=nullptr);
+    ExecutionState execution_state(RobotId robot) const;
     RobotSnapshot inspect(RobotId robot) const;
     std::span<const uint8_t> ram(RobotId robot) const;
 private:
@@ -92,14 +110,13 @@ private:
         bool debugger_attached = false;
         std::optional<uint64_t> queued_alarm;
     };
-    class WorkerPool;
     SimulatorConfig config_;
     std::unique_ptr<WorkerPool> workers_;
     uint64_t tick_ = 0, time_ns_ = 0, clock_remainder_ = 0;
     RobotId next_id_ = 1;
     std::map<RobotId, Robot> robots_;
-    std::map<RobotId, RobotId> uart_peers_;
+    using UartEndpoint = std::pair<RobotId, uint32_t>;
+    std::map<UartEndpoint, UartEndpoint> uart_peers_;
     std::set<std::pair<uint64_t, RobotId>> alarms_;
 };
 }
-

@@ -3,6 +3,7 @@
 #include "checksum.hpp"
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <string_view>
 #include <utility>
 #ifdef ROBOT_HAS_JIT
@@ -78,10 +79,11 @@ struct Instruction {
     uint8_t op;
     uint8_t native_count = 0;
     uint32_t a = 0;
-    size_t target = 0;
+    uint32_t target = 0;
+    uint32_t wasm_offset = 0;
 };
-#ifdef ROBOT_HAS_JIT
 constexpr uint8_t max_native_instructions = 32;
+#ifdef ROBOT_HAS_JIT
 bool can_compile(uint8_t op) {
     return op == 0x1a || (op >= 0x20 && op <= 0x22) || op == 0x41 ||
            op == 0x45 || jit::supports_binary(op);
@@ -97,7 +99,7 @@ struct NativeBlock {
 
 class NativeCache {
 public:
-    NativeBlock block(size_t function, size_t pc, std::span<const Instruction> code) {
+    const NativeBlock& block(size_t function, size_t pc, std::span<const Instruction> code) {
         const Key key{function, pc};
         const auto hit = probe(key);
         if (hit.entry) return hit.entry->second;
@@ -105,7 +107,8 @@ public:
         std::lock_guard lock(mutex_);
         const auto miss = probe(key);
         if (miss.entry) return miss.entry->second;
-        if (blocks_.size() == max_blocks) return {};
+        static constexpr NativeBlock fallback{};
+        if (blocks_.size() == max_blocks) return fallback;
         const auto entry = blocks_.emplace(key, compile(code)).first;
         // Map nodes and native code remain alive until the owning Module is destroyed.
         // Publish failed compilations too, so later callers reuse the interpreter fallback.
@@ -217,7 +220,14 @@ private:
 };
 #endif
 struct Signature { uint32_t params; bool result; };
-struct Function { uint32_t type, locals = 0; std::vector<Instruction> code; };
+struct Function {
+    uint32_t type, locals = 0;
+    std::vector<Instruction> code;
+#ifdef ROBOT_HAS_JIT
+    // Immutable blocks belong to the shared module, never to a robot.
+    std::unique_ptr<std::atomic<const NativeBlock*>[]> direct;
+#endif
+};
 struct Global { uint32_t value; bool writable; };
 struct Segment { uint32_t offset; std::vector<uint8_t> bytes; };
 unsigned width(uint8_t op) {
@@ -245,7 +255,7 @@ struct Module {
 };
 
 namespace {
-void decode(Reader r, const Module& module, Function& f) {
+void decode(Reader r, const Module& module, Function& f, const uint8_t* module_start) {
     const auto sig = module.types[f.type];
     f.locals = sig.params;
     for (auto n = r.count(); n; --n) {
@@ -254,7 +264,7 @@ void decode(Reader r, const Module& module, Function& f) {
     }
     struct Label {
         uint8_t op;
-        size_t instruction;
+        uint32_t instruction;
         unsigned height;
         bool dead = false, has_else = false;
         std::vector<size_t> branches;
@@ -275,8 +285,9 @@ void decode(Reader r, const Module& module, Function& f) {
     };
     while (!labels.empty()) {
         require(f.code.size() < 65536, "function too large");
-        Instruction i{r.byte()};
-        const auto pc = f.code.size();
+        const auto offset = uint32_t(r.bytes.data() - module_start);
+        Instruction i{.op = r.byte(), .wasm_offset = offset};
+        const auto pc = uint32_t(f.code.size());
         switch (i.op) {
         case 0x00: dead(); break;
         case 0x01: break;
@@ -381,6 +392,7 @@ void decode(Reader r, const Module& module, Function& f) {
     require(r.bytes.empty(), "trailing bytes in function body");
 #ifdef ROBOT_HAS_JIT
     uint8_t native_count = 0;
+    f.direct=std::make_unique<std::atomic<const NativeBlock*>[]>(f.code.size());
     for (auto it = f.code.rbegin(); it != f.code.rend(); ++it) {
         native_count = can_compile(it->op)
             ? std::min<int>(native_count + 1, max_native_instructions) : 0;
@@ -467,7 +479,7 @@ std::shared_ptr<const Module> validate(std::span<const uint8_t> bytes, WasmFeatu
         }
         case 10:
             require(s.count() == m->functions.size(), "code/function count mismatch");
-            for (auto& f : m->functions) decode(Reader{s.take(s.leb())}, *m, f);
+            for (auto& f : m->functions) decode(Reader{s.take(s.leb())}, *m, f, bytes.data());
             code_seen = true;
             break;
         case 11:
@@ -488,16 +500,32 @@ std::shared_ptr<const Module> validate(std::span<const uint8_t> bytes, WasmFeatu
     return m;
 }
 
-Vm::Vm(std::shared_ptr<const Module> module, uint32_t ram_cap, ExecutionMode mode)
+size_t debug_function_count(const Module& module) { return module.functions.size(); }
+
+std::vector<DebugInstruction> debug_instructions(const Module& module, size_t function) {
+    const auto& code = module.functions.at(function).code;
+    std::vector<DebugInstruction> result;
+    result.reserve(code.size());
+    for (const auto& instruction : code)
+        result.push_back({instruction.wasm_offset, instruction.op});
+    return result;
+}
+
+Vm::Vm(std::shared_ptr<const Module> module, uint32_t ram_cap, ExecutionMode mode, DebugMode debug)
     : module_(std::move(module)),
       bus_(module_ ? module_->initial : 0, module_ ? std::min(ram_cap, module_->maximum) : 0),
-      mode_(mode) {
+      mode_(debug == DebugMode::disabled ? mode : ExecutionMode::interpreter) {
     if (!module_) throw std::invalid_argument("missing validated module");
     for (const auto& g : module_->globals) globals_.push_back(g.value);
     for (const auto& segment : module_->data)
         for (size_t i = 0; i < segment.bytes.size(); ++i)
             bus_.store(segment.offset + i, 1, segment.bytes[i]);
     call(module_->entry);
+    if (debug != DebugMode::disabled) {
+        debug_.emplace();
+        if (debug == DebugMode::stop_on_entry)
+            stop_debugger(DebugStopReason::entry, {module_->entry, 0});
+    }
 }
 
 void Vm::call(size_t function) {
@@ -582,23 +610,128 @@ uint64_t Vm::checksum() const {
 
 std::optional<ExecutionLocation> Vm::location() const {
     if (frames_.empty()) return {};
+    if (debug_ && debug_->stop) return debug_->stop->location;
     const auto& frame = frames_.back();
     return ExecutionLocation{frame.function, frame.pc - (trap_ && frame.pc ? 1 : 0)};
 }
 
+bool Vm::set_breakpoints(std::span<const ExecutionLocation> locations) {
+    if (!debug_) return false;
+    for (const auto& [function, instruction] : locations)
+        if (function >= module_->functions.size() ||
+            instruction >= module_->functions[function].code.size()) return false;
+    std::vector<ExecutionLocation> replacement(locations.begin(), locations.end());
+    std::ranges::sort(replacement);
+    replacement.erase(std::unique(replacement.begin(), replacement.end()), replacement.end());
+    debug_->breakpoints = std::move(replacement);
+    return true;
+}
+
+std::optional<DebugStop> Vm::debug_stop() const {
+    return debug_ ? debug_->stop : std::nullopt;
+}
+
+void Vm::stop_debugger(DebugStopReason reason, ExecutionLocation location) {
+    debug_->stop = DebugStop{++debug_->stop_id, reason, location};
+    debug_->skip_breakpoint.reset();
+}
+
+bool Vm::debug_pause() {
+    if (!debug_ || trap_ || frames_.empty()) return false;
+    if (!debug_->stop) stop_debugger(DebugStopReason::pause, *location());
+    return true;
+}
+
+bool Vm::debug_resume(uint64_t stop_id, DebugResume mode) {
+    const auto stop = debug_stop();
+    if (!stop || stop->id != stop_id || trap_) return false;
+    if (stop->reason == DebugStopReason::breakpoint || mode != DebugResume::run)
+        debug_->skip_breakpoint = stop->location;
+    debug_->start_instructions = instructions_;
+    debug_->start_depth = frames_.size();
+    debug_->resume = mode;
+    debug_->stop.reset();
+    return true;
+}
+
+std::optional<DebugSnapshot> Vm::debug_snapshot(uint64_t stop_id) const {
+    const auto stop = debug_stop();
+    if (!stop || stop->id != stop_id) return std::nullopt;
+    DebugSnapshot result{*stop, instructions_, {}, globals_};
+    result.frames.reserve(frames_.size());
+    auto stack_end = stack_.end();
+    for (auto depth = frames_.size(); depth > 0; --depth) {
+        const auto& frame = frames_[depth - 1];
+        const auto stack_begin = stack_.begin() + frame.stack_base;
+        const auto frame_location = depth == frames_.size()
+            ? stop->location : ExecutionLocation{frame.function, frame.pc};
+        result.frames.push_back({frame_location, frame.locals,
+                                 {stack_begin, stack_end}, depth == irq_frame_depth_});
+        stack_end = stack_begin;
+    }
+    return result;
+}
+
+std::optional<std::vector<uint8_t>> Vm::debug_read_ram(uint64_t stop_id, size_t address,
+                                                      size_t count) const {
+    const auto stop = debug_stop();
+    const auto ram = bus_.ram();
+    if (!stop || stop->id != stop_id || address > ram.size() ||
+        count > Bus::page_size || count > ram.size() - address) return std::nullopt;
+    if (!count) return std::vector<uint8_t>{};
+    const auto range = ram.subspan(address, count);
+    return std::vector<uint8_t>(range.begin(), range.end());
+}
+
 RunState Vm::run(uint64_t budget) { return run_timed(budget, 0); }
 
-RunState Vm::run_timed(uint64_t budget, uint64_t duration_ns) try {
+using ProbeClock=std::chrono::steady_clock;
+static uint64_t elapsed_ns(ProbeClock::time_point start) {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(ProbeClock::now()-start).count();
+}
+RunState Vm::run_timed(uint64_t budget,uint64_t duration_ns,VmProbe* probe) {
+    const bool fast=mode_==ExecutionMode::fleet && !debug_ && bus_.single_i2c() && module_->irq_entry==UINT32_MAX;
+    if (!probe) return fast ? run_loop<true,false>(budget,duration_ns,nullptr)
+                            : run_loop<false,false>(budget,duration_ns,nullptr);
+    auto start=ProbeClock::now();
+    auto result=fast ? run_loop<true,true>(budget,duration_ns,probe)
+                     : run_loop<false,true>(budget,duration_ns,probe);
+    probe->run_ns+=elapsed_ns(start);
+    return result;
+}
+
+template<bool Fast,bool Measure>
+RunState Vm::run_loop(uint64_t budget,uint64_t duration_ns,VmProbe* probe) try {
     if (trap_) std::rethrow_exception(trap_);
+    if (debug_ && debug_->stop) return RunState::paused;
     if (!frames_.empty() && bus_.power() == Power::sleep) return RunState::sleeping;
     // Distribute the tick duration over the available CU using integer arithmetic.
-    const bool timed = bus_.serial() && budget && duration_ns;
+    const bool timed = (Fast || bus_.serial()) && budget && duration_ns;
     const auto denominator = budget;
     const auto whole_ns = timed ? duration_ns / denominator : 0;
     const auto fraction = timed ? duration_ns % denominator : 0;
     uint64_t remainder = 0, simulated = bus_.serial_time();
+    // Cache the integer quotient and remainder for each legal block length.
+    // Adding two remainders via subtraction also works near UINT64_MAX.
+    struct Offset { uint64_t ns, rem; };
+    Offset offsets[max_native_instructions+1];
+    if constexpr (Fast) {
+        offsets[0]={0,0};
+        for (size_t n=1;timed && n<=max_native_instructions && n<=budget;++n) {
+            auto prev=offsets[n-1];
+            const bool carry=prev.rem>=denominator-fraction;
+            offsets[n]={prev.ns+whole_ns+carry,carry ? prev.rem-(denominator-fraction) : prev.rem+fraction};
+        }
+    }
     auto advance = [&](size_t count, uint64_t& time, uint64_t& carry) {
         if (!timed) return;
+        if constexpr (Fast) {
+            const auto offset=offsets[count];
+            const bool extra=carry>=denominator-offset.rem;
+            time+=offset.ns+extra;
+            carry=extra ? carry-(denominator-offset.rem) : carry+offset.rem;
+            return;
+        }
         time += whole_ns * count;
         for (size_t i = 0; i < count && fraction; ++i) {
             if (carry >= denominator - fraction) {
@@ -609,22 +742,62 @@ RunState Vm::run_timed(uint64_t budget, uint64_t duration_ns) try {
     };
     auto pop = [&] { const auto v = stack_.back(); stack_.pop_back(); return v; };
     while (!frames_.empty()) {
-        if (timed) bus_.advance_serial(simulated);
+        if (timed) {
+            if constexpr (Fast) bus_.advance_single_i2c(simulated);
+            else bus_.advance_serial(simulated);
+        }
+        if (!Fast && debug_ && instructions_ != debug_->start_instructions) {
+            const auto mode = debug_->resume;
+            const auto depth = frames_.size();
+            if (mode == DebugResume::step_into ||
+                (mode == DebugResume::step_over && depth <= debug_->start_depth) ||
+                (mode == DebugResume::step_out && depth < debug_->start_depth)) {
+                const auto next = *location();
+                const auto reason = std::ranges::binary_search(debug_->breakpoints, next)
+                    ? DebugStopReason::breakpoint : DebugStopReason::step;
+                stop_debugger(reason, next);
+                return RunState::paused;
+            }
+        }
         if (!budget) return RunState::budget;
-        const auto enabled = !irq_frame_depth_ && module_->irq_entry != UINT32_MAX
+        const auto enabled = !Fast && !irq_frame_depth_ && module_->irq_entry != UINT32_MAX
             ? bus_.irq_enable() : 0;
-        if (const auto pending = enabled & bus_.pending_irq()) {
-            stack_.push_back(pending);
-            call(module_->irq_entry);
+        if (const auto pending = Fast ? 0u : enabled & bus_.pending_irq()) {
+            try {
+                stack_.push_back(pending);
+                call(module_->irq_entry);
+            } catch (...) {
+                if (debug_) stop_debugger(DebugStopReason::trap, *location());
+                throw;
+            }
             irq_frame_depth_ = frames_.size();
         }
         auto& frame = frames_.back();
         const auto& code = module_->functions[frame.function].code;
+        if (!Fast && debug_) {
+            const ExecutionLocation current{frame.function, frame.pc};
+            const bool skip = debug_->skip_breakpoint == current &&
+                              debug_->start_depth == frames_.size();
+            debug_->skip_breakpoint.reset();
+            if (!skip && std::ranges::binary_search(debug_->breakpoints, current)) {
+                stop_debugger(DebugStopReason::breakpoint, current);
+                return RunState::paused;
+            }
+        }
 #ifdef ROBOT_HAS_JIT
         const auto count = code[frame.pc].native_count;
-        if (mode_ == ExecutionMode::automatic && count >= 2 && count <= budget) {
-            const auto block = module_->native.block(frame.function, frame.pc,
-                                                    std::span(code).subspan(frame.pc, count));
+        if ((Fast || mode_ != ExecutionMode::interpreter) && count >= 2 && count <= budget) {
+            ProbeClock::time_point begin;
+            if constexpr (Measure) begin=ProbeClock::now();
+            const NativeBlock* cached=nullptr;
+            if constexpr (Fast)
+                cached=module_->functions[frame.function].direct[frame.pc].load(std::memory_order_acquire);
+            if (!cached) {
+                cached=&module_->native.block(frame.function,frame.pc,std::span(code).subspan(frame.pc,count));
+                if constexpr (Fast)
+                    module_->functions[frame.function].direct[frame.pc].store(cached,std::memory_order_release);
+            }
+            const auto& block=*cached;
             const auto size = stack_.size();
             if (block.entry && block.stack_inputs <= size - frame.stack_base) {
                 auto block_end = simulated;
@@ -643,6 +816,10 @@ RunState Vm::run_timed(uint64_t budget, uint64_t duration_ns) try {
                     budget -= block.count;
                     instructions_ += block.count;
                     native_instructions_ += block.count;
+                    if constexpr (Measure) {
+                        probe->block_ns+=elapsed_ns(begin);
+                        ++probe->blocks;
+                    }
                     simulated = block_end;
                     remainder = block_remainder;
                     continue;
@@ -650,7 +827,7 @@ RunState Vm::run_timed(uint64_t budget, uint64_t duration_ns) try {
             }
         }
 #endif
-        const auto i = code[frame.pc++];
+        const auto& i = code[frame.pc++];
         --budget;
         ++instructions_;
         advance(1, simulated, remainder);
@@ -706,6 +883,13 @@ RunState Vm::run_timed(uint64_t budget, uint64_t duration_ns) try {
         }
         default:
             if (const auto bytes = width(i.op)) {
+                ProbeClock::time_point start;
+                uint64_t before=0;
+                if constexpr (Measure) {
+                    ++probe->memory_ops;
+                    before=bus_.mmio_accesses();
+                    start=ProbeClock::now();
+                }
                 if (i.op >= 0x36) {
                     const auto value = pop();
                     bus_.store(uint64_t(pop()) + i.a, bytes, value);
@@ -714,6 +898,12 @@ RunState Vm::run_timed(uint64_t budget, uint64_t duration_ns) try {
                     if (i.op == 0x2c && (value & 0x80)) value |= 0xffffff00u;
                     if (i.op == 0x2e && (value & 0x8000)) value |= 0xffff0000u;
                     stack_.push_back(value);
+                }
+                if constexpr (Measure) {
+                    if (bus_.mmio_accesses()!=before) {
+                        probe->mmio_ns+=elapsed_ns(start);
+                        probe->mmio+=bus_.mmio_accesses()-before;
+                    }
                 }
             } else {
                 const auto b = pop(), a = pop();
@@ -724,6 +914,8 @@ RunState Vm::run_timed(uint64_t budget, uint64_t duration_ns) try {
     return RunState::finished;
 } catch (...) {
     trap_ = std::current_exception();
+    if (debug_ && !debug_->stop && !frames_.empty())
+        stop_debugger(DebugStopReason::trap, *location());
     throw;
 }
 }
